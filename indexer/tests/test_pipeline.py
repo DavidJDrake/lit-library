@@ -277,3 +277,26 @@ def test_isbn_override_keys_the_enrichment_lookup(tmp_path, make_epub):
     rec = Recorder()
     build_books(records_from_disk(root, HashCache(None)), overrides_path=tmp_path / "overrides.yaml", added_path=tmp_path / "added.json", enricher=rec)
     assert rec.isbns == ["9781838821562"]
+
+
+def test_an_interrupted_scan_does_not_prune_unseen_hash_entries(tmp_path, make_epub, make_pdf, monkeypatch):
+    import ebook_indexer.pipeline as pipeline
+    root = make_library(tmp_path, make_epub, make_pdf)
+    cache = tmp_path / "hashes.json"
+    records_from_disk(root, HashCache(cache))
+    data = json.loads(cache.read_text())
+    data["Gone Bundle/EPUB/unseen.epub"] = {"size": 1, "mtime": 1.0, "sha256": "ab" * 32}
+    cache.write_text(json.dumps(data))
+
+    real, calls = pipeline.extract_file, []
+
+    def fail_on_second(f):
+        calls.append(f)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real(f)
+
+    monkeypatch.setattr(pipeline, "extract_file", fail_on_second)
+    with pytest.raises(KeyboardInterrupt):
+        records_from_disk(root, HashCache(cache))
+    assert "Gone Bundle/EPUB/unseen.epub" in json.loads(cache.read_text())
