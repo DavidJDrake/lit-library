@@ -1,4 +1,5 @@
-library_root: /path/to/your/ebooks
+inbox_root: /path/to/lit-inbox   # drop new books here; `ingest` uploads them to S3 and empties it
+# library_root: /path/to/your/ebooks   # only for the one-off `migrate` / `verify-migration`
 output_dir: out            # catalog.json + covers/ land here (relative to repo root)
 metadata_dir: metadata     # enrichment cache, overrides.yaml, added.json
 aws_region: us-east-1

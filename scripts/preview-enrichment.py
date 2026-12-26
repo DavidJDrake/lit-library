@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Preview what enrichment would change, without publishing anything.
 
-Builds the catalogue in memory with enrichment enabled -- writing neither
+Builds the catalogue in memory from the S3 manifest (read-only) with enrichment enabled -- writing neither
 added.json, covers/, nor out/, and never touching AWS -- then compares each
 book against the currently published catalogue and writes a review file:
 every book whose title, authors, year, publisher, subjects or description
@@ -33,8 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "indexer" / "src"))
 from ebook_indexer.config import load_config  # noqa: E402
 from ebook_indexer.enrich import Enricher  # noqa: E402
-from ebook_indexer.hashes import HashCache  # noqa: E402
-from ebook_indexer.pipeline import build_books, records_from_disk  # noqa: E402
+from ebook_indexer.manifest import ManifestMissing, load_manifest  # noqa: E402
+from ebook_indexer.pipeline import build_books, records_from_manifest  # noqa: E402
 
 FIELDS = ("title", "authors", "year", "publisher", "subjects", "description")
 
@@ -181,8 +181,15 @@ def main(argv: list[str] | None = None) -> int:
         google_books_api_key=os.environ.get("GOOGLE_BOOKS_API_KEY") or None,
         offline=args.offline,
     )
+    import boto3
+
+    try:
+        manifest = load_manifest(boto3.client("s3", region_name=cfg.aws_region), cfg.books_bucket)
+    except ManifestMissing:
+        print(f"refusing to preview: manifest missing in {cfg.books_bucket}", file=sys.stderr)
+        return 2
     books, _covers = build_books(
-        records_from_disk(cfg.library_root, HashCache(cfg.metadata_dir / "hashes.json")),
+        records_from_manifest(manifest, lambda sha: None),
         overrides_path=cfg.metadata_dir / "overrides.yaml",
         added_path=cfg.metadata_dir / "added.json",
         enricher=enricher,

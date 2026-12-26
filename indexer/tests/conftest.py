@@ -10,6 +10,7 @@ from pathlib import Path
 # regardless of which checkout's venv happens to run the suite. Do this
 # before any other import, in case one of them pulls in ebook_indexer.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # shared test helpers (s3fakes)
 
 import io
 import zipfile

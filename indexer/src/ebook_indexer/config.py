@@ -6,7 +6,8 @@ import yaml
 
 @dataclass
 class Config:
-    library_root: Path
+    library_root: Path | None  # only migrate / verify-migration read the local library
+    inbox_root: Path | None
     output_dir: Path
     metadata_dir: Path
     aws_region: str
@@ -25,7 +26,8 @@ def load_config(path: Path) -> Config:
         return p if p.is_absolute() else base / p
 
     return Config(
-        library_root=Path(raw["library_root"]),
+        library_root=Path(raw["library_root"]) if raw.get("library_root") else None,
+        inbox_root=Path(raw["inbox_root"]) if raw.get("inbox_root") else None,
         output_dir=_dir("output_dir"),
         metadata_dir=_dir("metadata_dir"),
         aws_region=raw.get("aws_region", "us-east-1"),
