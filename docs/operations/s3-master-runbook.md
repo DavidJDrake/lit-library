@@ -21,6 +21,11 @@ Conventions used below:
   BOOKS=$(out BooksBucketName); BACKUP=$(out BackupBucketName)
   ```
 
+- `<region>` (used in the profiles below) is the stack's region: `region` in
+  `infra/config.local.json`, which should equal `aws_region` in `config.yaml`.
+- Publishing is blocked from the moment this branch merges until step 6 is done.
+  `ingest` and `index` refuse to run (exit 2) while there is no manifest, so
+  `scripts/publish-new.sh` fails by design in that window. Do not work around it.
 - `admin` means your existing admin credentials (the `funandgames` IAM user, or
   the `lit-admin` role once step 4 is done). `lit-publisher` means the
   publish-only user from step 3.
@@ -44,11 +49,15 @@ Verify:
 
 ```bash
 aws iam get-user --user-name "$(out PublisherUserName)"
-aws lambda list-functions --query "Functions[?contains(FunctionName,'Retention')].FunctionName"
+aws cloudformation describe-stack-resources --stack-name <stack-name> \
+  --query "StackResources[?ResourceType=='AWS::Lambda::Function' && starts_with(LogicalResourceId,'RetentionFn')].PhysicalResourceId" \
+  --output text
 ```
 
-The first shows the `lit-publisher` user; the second lists the retention
-function. The books and backup buckets are `RETAIN`, so the deploy does not
+The first shows the `lit-publisher` user; the second prints the retention
+function's name (exactly one; `<stack-name>` is the top-level key in
+`infra/outputs.json`). Do not filter on `contains(FunctionName,'Retention')`,
+which also matches the `LogRetention` helper CDK adds. The books and backup buckets are `RETAIN`, so the deploy does not
 replace them.
 
 ## 2. Enable Object Lock on the books and backup buckets (Jay, admin)
@@ -102,9 +111,12 @@ aws lambda invoke --function-name <name> --invocation-type Event /tmp/retention-
 aws logs tail /aws/lambda/<name> --follow
 ```
 
-Wait for a `retention.bucket` log line for each bucket (a
-`retention.bucket_failed` or `retention.object_failed` line means something
-did not lock; read its error), then Ctrl-C. Then check one key:
+Wait for exactly 2 `retention.bucket` log lines, one for the books bucket and
+one for the backup bucket (a `retention.bucket_failed` or
+`retention.object_failed` line means something did not lock; read its error).
+A `deadline reached` line means the run ran out of time before checking
+everything: invoke the function again and wait for 2 fresh `retention.bucket`
+lines without it. Then Ctrl-C. Then check one key:
 
 ```bash
 KEY=$(aws s3api list-objects-v2 --bucket "$BOOKS" --prefix books/ --max-items 1 --query 'Contents[0].Key' --output text)
@@ -114,6 +126,28 @@ aws s3api get-object-retention --bucket "$BOOKS" --key "$KEY"
 It must show `Mode: COMPLIANCE` and a `RetainUntilDate` about 37 days out. The
 existing library is already under `books/`; if the bucket is somehow empty,
 `KEY` is `None`, so skip this check and repeat it after step 6.
+
+Check that the backup writers still work against the now-locked backup bucket
+(admin; both write there):
+
+```bash
+scripts/backup.sh --dry-run        # must list uploads and exit 0
+scripts/backup.sh                  # real run; must exit 0
+```
+
+Then invoke the backup Lambda once by hand and confirm it succeeds. Find its
+name as above, with `starts_with(LogicalResourceId,'BackupFn')`:
+
+```bash
+aws cloudformation describe-stack-resources --stack-name <stack-name> \
+  --query "StackResources[?ResourceType=='AWS::Lambda::Function' && starts_with(LogicalResourceId,'BackupFn')].PhysicalResourceId" \
+  --output text
+aws lambda invoke --function-name <name> /tmp/backup-out.json && cat /tmp/backup-out.json
+aws logs tail /aws/lambda/<name> --since 5m
+```
+
+The invoke must return `StatusCode 200` with no `FunctionError`, and the logs
+must show no `AccessDenied`. If a writer fails, stop and fix it before step 3.
 
 ## 3. Create the publisher's access key (Jay)
 
@@ -285,8 +319,8 @@ e. **Gate:** only after d passes, delete the `funandgames` access key, and then
    the `funandgames` user itself:
 
    ```bash
-   aws iam list-access-keys --user-name funandgames
-   aws iam delete-access-key --user-name funandgames --access-key-id <key id>   # run under AWS_PROFILE=lit-admin
+   AWS_PROFILE=lit-admin aws iam list-access-keys --user-name funandgames
+   AWS_PROFILE=lit-admin aws iam delete-access-key --user-name funandgames --access-key-id <key id>
    ```
 
    (Remove its console access, MFA device and attached policies before
@@ -320,7 +354,10 @@ README's residual risks).
 ## 6. Migrate (Claude runs; deletion needs Jay's OK)
 
 Prerequisites: steps 1 to 4 done, `config.yaml` has `books_bucket` and
-`site_bucket` set, and `library_root` points at the existing local library.
+`site_bucket` set, `library_root` points at the existing local library, and
+`inbox_root` is set to a folder that exists. Create it now
+(`mkdir -p <inbox_root>`): `ingest` exits 2 if the path is missing, and the
+inbox must be a different folder from the library.
 Every object uploaded by `migrate --apply` is locked for 30 days and cannot
 be deleted early, so read the dry run carefully first.
 
@@ -339,7 +376,17 @@ PY=.venv/bin/python
    ```
 
    Read `matched`, `uploaded`, `mismatched_reuploaded` and `extra_in_s3`.
-   `extra_in_s3` keys are listed and never deleted.
+   `extra_in_s3` keys are listed and never deleted. The totals
+   (`matched + uploaded + mismatched_reuploaded`) must equal the number of book
+   files in the library (count them independently, for example with `find`).
+   `migrate` exits 2 and writes nothing if the scan finds zero files, which
+   catches a wrong `library_root`. If an empty or wrong manifest was written
+   anyway, recover by delete-marking it, with no version id, so it can be
+   migrated again:
+
+   ```bash
+   aws s3api delete-object --bucket "$BOOKS" --key manifest/library.json
+   ```
 2. **Apply.** Uploads missing files and writes `manifest/library.json`. It
    refuses if a manifest already exists:
 
@@ -349,14 +396,27 @@ PY=.venv/bin/python
 
    A multi-GB upload that is interrupted leaves the local file and no manifest
    entry; re-run the same command.
-3. **Verify.** The catalogue built from the manifest must equal the one built
+3. **S3 parity re-check.** `verify-migration` compares catalogues only; it
+   does not look at the objects in S3. Re-run the dry run, which checks every
+   object's size and checksum against the local file even though a manifest
+   now exists (it prints a note that `--apply` will refuse):
+
+   ```bash
+   $PY -m ebook_indexer migrate --config ../config.yaml
+   ```
+
+   It must print `uploaded: 0`, `mismatched_reuploaded: 0`, and `matched`
+   equal to the number of entries in the manifest (the `<n>` in the next
+   step's `catalogues match (<n> books)`). Anything else means stop and investigate the
+   listed keys: a second `--apply` is refused while a manifest exists.
+4. **Verify.** The catalogue built from the manifest must equal the one built
    from disk. It must print `catalogues match (<n> books)` and exit 0. Any
    `difference(s)` line means stop and investigate:
 
    ```bash
    $PY -m ebook_indexer verify-migration --config ../config.yaml
    ```
-4. **Index and publish from the manifest.** `index` refuses (exit 2) if the
+5. **Index and publish from the manifest.** `index` refuses (exit 2) if the
    manifest is missing or empty, so it cannot publish an empty catalogue:
 
    ```bash
@@ -365,9 +425,10 @@ PY=.venv/bin/python
    ```
 
    Then open the site and confirm the book count and a download.
-5. **Restore drill.** This is the real test that restore works. It uses one
-   tiny throwaway object. Its versions stay under Object Lock for 30 days, so
-   the bytes are tiny but cannot be deleted early.
+6. **Restore drill.** This is the real test that restore works, including the
+   multipart copy path, which only objects of 8 MiB or more use. The throwaway
+   object is therefore 9 MiB. Its versions stay under Object Lock for 30 days
+   and cannot be deleted early; that costs pennies.
 
    The shell may be new since step 2, so set the bucket again:
 
@@ -376,42 +437,58 @@ PY=.venv/bin/python
    out() { python3 -c "import json,sys;print(next(iter(json.load(open('infra/outputs.json')).values()))[sys.argv[1]])" "$1"; }
    BOOKS=$(out BooksBucketName)
    cd indexer; PY=.venv/bin/python; export AWS_PROFILE=lit-publisher
-   KEY=books/_restore-drill/drill.txt
-   printf 'original' > /tmp/drill-orig.txt
-   SHA=$(sha256sum /tmp/drill-orig.txt | cut -d' ' -f1)
-   aws s3api put-object --bucket "$BOOKS" --key "$KEY" --body /tmp/drill-orig.txt \
-     --checksum-algorithm SHA256 --metadata sha256="$SHA"
-   sleep 5; BEFORE=$(date -u +%Y-%m-%dT%H:%M:%SZ); sleep 5     # note the time
-   printf 'overwritten' > /tmp/drill-new.txt
-   aws s3api put-object --bucket "$BOOKS" --key "$KEY" --body /tmp/drill-new.txt \
+   KEY=books/_restore-drill/drill.bin
+   head -c 9437184 /dev/urandom > /tmp/drill-orig.bin      # 9 MiB: forces the multipart copy
+   SHA=$(sha256sum /tmp/drill-orig.bin | cut -d' ' -f1)
+   aws s3api put-object --bucket "$BOOKS" --key "$KEY" --body /tmp/drill-orig.bin \
+     --checksum-algorithm SHA256 --metadata sha256="$SHA" --storage-class INTELLIGENT_TIERING
+   # BEFORE comes from S3's clock, not the local one (WSL2 clocks drift):
+   # the first put's LastModified plus one second.
+   BEFORE=$(python3 - "$(aws s3api head-object --bucket "$BOOKS" --key "$KEY" --query LastModified --output text)" <<'PY'
+import sys
+from datetime import datetime, timedelta, timezone
+t = datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")).astimezone(timezone.utc)
+print((t + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+PY
+   )
+   echo "BEFORE=$BEFORE"; sleep 5                           # the overwrite must land after BEFORE
+   printf 'overwritten' > /tmp/drill-new.bin
+   aws s3api put-object --bucket "$BOOKS" --key "$KEY" --body /tmp/drill-new.bin \
      --checksum-algorithm SHA256 --metadata sha256=changed
    $PY -m ebook_indexer restore --config ../config.yaml --to "$BEFORE"           # dry run
    ```
 
-   The plan must include a `copy-forward books/_restore-drill/drill.txt <version>` line
+   The plan must include a `copy-forward books/_restore-drill/drill.bin <version>` line
    for the drill key. Real keys appear in the plan only if they changed since
    `$BEFORE`, which should be none. Check that no line says `delete-marker`
    for a real book and that there is no manifest warning. Then:
 
    ```bash
    $PY -m ebook_indexer restore --config ../config.yaml --to "$BEFORE" --apply
-   aws s3api head-object --bucket "$BOOKS" --key "$KEY" --query Metadata.sha256 --output text
+   aws s3api head-object --bucket "$BOOKS" --key "$KEY" --query '[Metadata.sha256,StorageClass,ContentLength]' --output text
    echo "$SHA"
+   aws s3api get-object-attributes --bucket "$BOOKS" --key "$KEY" --object-attributes Checksum ObjectParts
    ```
 
-   The two values must be identical. Then clean up the current version. The
+   Check all of these: the metadata sha256 equals `$SHA`; `StorageClass` is
+   `INTELLIGENT_TIERING` (head-object omits the field for STANDARD, so a blank
+   or `None` there is a failure); `ContentLength` is `9437184`; and
+   `get-object-attributes` shows a `ChecksumSHA256` value (a multipart copy
+   shows an `ObjectParts` block with more than one part). Then clean up the current version. The
    drill key is not in the manifest, so `remove` would not find it; use
    `delete-object` without a version id (this adds a delete marker, and the old
    versions stay locked for 30 days):
 
    ```bash
    aws s3api delete-object --bucket "$BOOKS" --key "$KEY"
-   rm /tmp/drill-orig.txt /tmp/drill-new.txt
+   rm /tmp/drill-orig.bin /tmp/drill-new.bin
    ```
-6. **Delete the local bundle folders: needs Jay's explicit OK.** Do not run
+7. **Delete the local bundle folders: needs Jay's explicit OK.** Do not run
    this step on a general "go ahead" from earlier. Ask first, naming the
-   folders. Preconditions: `verify-migration` printed `catalogues match`, the
-   site shows the full library, and the restore drill passed.
+   folders. Preconditions, all of them: the S3 parity re-check (item 3) showed
+   `uploaded: 0`, `mismatched_reuploaded: 0` and `matched` equal to the manifest
+   entry count; `verify-migration` printed `catalogues match`; the site shows
+   the full library; and the restore drill passed.
 
    - Delete: the bundle folders under `~/projects/ebooks` (the library files
      that were uploaded).

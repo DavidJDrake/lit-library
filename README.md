@@ -191,7 +191,8 @@ The step-by-step setup is in
 - **Restore of large files is only tested against a fake.** Restore copies
   with `ChecksumAlgorithm` set, including multipart copies, and that has only
   been checked against a fake S3 in the offline tests. The restore drill in the
-  runbook (step 6, item 5) is the real verification; do it before relying on restore.
+  runbook (step 6, item 6) uses a 9 MiB object so that it exercises the real
+  multipart copy path; do it before relying on restore.
 - **Tagging.** No code tags objects today. If objects are ever tagged,
   restore will additionally need `s3:GetObjectVersionTagging` on the
   `lit-publisher` policy.
