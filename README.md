@@ -75,7 +75,7 @@ flowchart LR
     SM[(Secrets Manager<br/>cookie-signing key)]
     SES[(SES)]
   end
-  IDX -->|books| BOOKS
+  IDX -->|"ingest from inbox, manifest"| BOOKS
   IDX -->|catalog + covers| SITE
   CF -->|"/ (public)"| SITE
   CF -->|"/catalog.json, /covers/* (signed cookie)"| SITE
@@ -135,24 +135,66 @@ history are the interesting part.
 
 ### Removing a book
 
-Delete the file from the library and republish; the catalog is rebuilt from a
-fresh scan, so it disappears from the site at once and nobody is notified,
-because nothing new arrived.
-
-Publishing only ever uploads, so the stored copy stays behind: unreachable
-through the site, since download links are only minted for catalogued books, but
-still there and still paid for. `prune` finds those leftovers and reports them,
-and removes them when you add `--delete`:
-
 ```bash
 cd indexer
-.venv/bin/python -m ebook_indexer prune --config ../config.yaml            # report
-.venv/bin/python -m ebook_indexer prune --config ../config.yaml --delete   # remove
+.venv/bin/python -m ebook_indexer remove --config ../config.yaml <book-id-or-rel-path>
+scripts/publish-new.sh   # from the repo root, to rebuild the catalog
 ```
 
-It refuses to run at all if the library scan comes back empty, which almost
-always means the library is not where the config says rather than that every
-book has been deleted.
+`remove` deletes the book's current S3 object (leaving a delete marker, never
+deleting a version) and drops its entry from the manifest. The catalog is then
+rebuilt from the manifest, so the book disappears from the site and nobody is
+notified. The old version stays recoverable for 30 days. `remove` replaces the
+old `prune --delete`; `prune` no longer exists.
+
+### The library lives in S3
+
+S3 is the master copy. The books bucket holds the files and a manifest
+(`manifest/library.json`, with a stored cover thumbnail per book under
+`manifest/covers/`). New books go into an inbox folder (`inbox_root` in
+`config.yaml`); `ebook_indexer ingest` uploads them, records them in the
+manifest, and empties the inbox. `index` builds the catalog from the manifest,
+not from a local scan, and refuses to run if the manifest is missing or empty,
+so a wrong bucket can never publish an empty catalog. `scripts/publish-new.sh`
+runs ingest, index and publish in one step. `migrate` and `verify-migration`
+are the one-off tools that moved the original on-disk library into S3.
+
+### Protection and restore
+
+- **Versioning plus Object Lock.** The books and backup buckets are versioned
+  and use Object Lock in compliance mode with 30 days default retention, so a
+  version cannot be deleted by anyone, root included, for 30 days.
+- **Weekly retention extender.** A Lambda pushes every current version's
+  retain-until out to now + 37 days, so even a malicious delete cannot destroy
+  the current library within 30 days.
+- **Publish-only credentials.** Day-to-day publishing runs as the IAM user
+  `lit-publisher` (key in `pass`, handed to the AWS CLI by
+  `scripts/aws-publisher-credentials.sh`). It can write and delete current
+  objects, but is explicitly denied `s3:DeleteObjectVersion` and any change to
+  versioning, lifecycle, Object Lock, or bucket policy. Run it with
+  `AWS_PROFILE=lit-publisher`. Deploys and `scripts/deploy-web.sh` need admin
+  credentials, which should sit behind MFA.
+- **Point-in-time restore.** `ebook_indexer restore --config ../config.yaml --to
+  <ISO-8601 time with timezone>` prints a plan; add `--apply` to copy the
+  versions from that time forward, then run `scripts/publish-new.sh`. It never
+  deletes a version.
+
+The step-by-step setup is in
+[`docs/operations/s3-master-runbook.md`](docs/operations/s3-master-runbook.md).
+
+**Residual risks.**
+
+- **Whole-account loss.** Object Lock protects against deletes inside the
+  account, not against losing the account itself. This is mitigated by root MFA
+  with no root access keys, and by the fact that the books can be downloaded
+  again from their original sources.
+- **Restore of large files is only tested against a fake.** Restore copies
+  with `ChecksumAlgorithm` set, including multipart copies, and that has only
+  been checked against a fake S3 in the offline tests. The restore drill in the
+  runbook (step 6) is the real verification; do it before relying on restore.
+- **Tagging.** No code tags objects today. If objects are ever tagged,
+  restore will additionally need `s3:GetObjectVersionTagging` on the
+  `lit-publisher` policy.
 
 ## Deploy your own
 

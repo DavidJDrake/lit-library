@@ -1,0 +1,337 @@
+# S3-master library runbook
+
+S3 is the master copy of the library. The books bucket holds the files and
+`manifest/library.json`; the local folder is only a staging inbox. This runbook
+takes the live account from the old layout (library on disk, `publish` uploads
+it) to the new one, and covers day-to-day use afterwards.
+
+Who does what: Jay runs everything unless a step says **(Claude runs)**. Nothing
+here is run by a script on its own, and no step deletes local files without
+Jay's explicit OK (step 6).
+
+Conventions used below:
+
+- Bucket names are never typed in by hand. They are stack outputs
+  (`BooksBucketName`, `BackupBucketName`, `SiteBucketName`) in
+  `infra/outputs.json`, which `npm run deploy` writes. Set them once per shell:
+
+  ```bash
+  cd ~/projects/ebook-share
+  out() { python3 -c "import json,sys;print(next(iter(json.load(open('infra/outputs.json')).values()))[sys.argv[1]])" "$1"; }
+  BOOKS=$(out BooksBucketName); BACKUP=$(out BackupBucketName)
+  ```
+
+- `admin` means your existing admin credentials (the `funandgames` IAM user, or
+  the `lit-admin` role once step 4 is done). `lit-publisher` means the
+  publish-only user from step 3.
+- None of the scripts or the indexer select an AWS profile; they use the default
+  credential chain. Day-to-day publishing therefore runs with
+  `AWS_PROFILE=lit-publisher` set. `scripts/deploy-web.sh` and `cdk deploy`
+  stay admin-only, because they need deletes and IAM changes that
+  `lit-publisher` is denied.
+
+## 1. Deploy (Jay, admin)
+
+The stack now includes the weekly retention Lambda (`Retention`) and the
+publish-only IAM user (`Publisher`, user name `lit-publisher`).
+
+```bash
+cd infra && npm run deploy
+python3 ../scripts/apply-outputs.py     # copies bucket names into ../config.yaml
+```
+
+Verify:
+
+```bash
+aws iam get-user --user-name "$(out PublisherUserName)"
+aws lambda list-functions --query "Functions[?contains(FunctionName,'Retention')].FunctionName"
+```
+
+The first shows the `lit-publisher` user; the second lists the retention
+function. The books and backup buckets are `RETAIN`, so the deploy does not
+replace them.
+
+## 2. Enable Object Lock on the books and backup buckets (Jay, admin)
+
+```bash
+LOCK='{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"COMPLIANCE","Days":30}}}'
+aws s3api put-object-lock-configuration --bucket "$BOOKS"  --object-lock-configuration "$LOCK"
+aws s3api put-object-lock-configuration --bucket "$BACKUP" --object-lock-configuration "$LOCK"
+```
+
+Verify:
+
+```bash
+aws s3api get-object-lock-configuration --bucket "$BOOKS"
+aws s3api get-object-lock-configuration --bucket "$BACKUP"
+```
+
+Each must show `"ObjectLockEnabled": "Enabled"` and a default retention of
+`COMPLIANCE`, `30` days.
+
+Why the CLI and not CDK: changing `ObjectLockEnabled` on a bucket in
+CloudFormation can force a replacement, and these buckets are `RETAIN` and hold
+the library. Doing it once by hand avoids any chance of a replacement.
+
+This cannot be undone. Once enabled, Object Lock cannot be turned off, and
+compliance-mode retention cannot be shortened or removed by anyone, including
+root. Every object version written from now on is undeletable for 30 days. The
+weekly retention Lambda pushes each current version's retain-until out to
+now + 37 days, so a delete issued today cannot destroy the current library
+inside 30 days. Noncurrent versions are not extended; they expire as the
+lifecycle rules say (30 days on the books bucket, 90 on the backup bucket).
+
+## 3. Create the publisher's access key (Jay)
+
+1. IAM console, Users, `lit-publisher`, Security credentials, Create access key
+   (use case: "Application running outside AWS"). Keep the page open.
+2. Store the key in `pass`, two lines (access key id, then secret access key):
+
+   ```bash
+   pass insert -m aws/lit-publisher
+   ```
+
+3. Add the profile to `~/.aws/config`, using the absolute path to the repo
+   script:
+
+   ```ini
+   [profile lit-publisher]
+   region = us-east-1
+   credential_process = /home/jay/projects/ebook-share/scripts/aws-publisher-credentials.sh
+   ```
+
+   The helper prints the credential JSON and writes no file. Do not run it by
+   hand, because it prints the secret.
+4. Close the console page. The secret is not shown again.
+
+Verify:
+
+```bash
+AWS_PROFILE=lit-publisher aws sts get-caller-identity
+AWS_PROFILE=lit-publisher aws s3api delete-object --bucket "$BOOKS" --key books/nothing --version-id 1
+```
+
+The first must show `user/lit-publisher`. The second must fail with
+`AccessDenied`: the user is explicitly denied `s3:DeleteObjectVersion`.
+
+## 4. Put the admin credentials behind MFA (Jay)
+
+Pick the variant that matches your MFA device. Do all of it before deleting
+anything.
+
+### Variant A: authenticator app (virtual MFA)
+
+1. Create the role `lit-admin` with `AdministratorAccess`. Its trust policy
+   allows your IAM user only when MFA was used:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Principal": {"AWS": "arn:aws:iam::<account-id>:user/funandgames"},
+       "Action": "sts:AssumeRole",
+       "Condition": {"Bool": {"aws:MultiFactorAuthPresent": "true"}}
+     }]
+   }
+   ```
+
+2. Remove direct admin permissions from `funandgames`, leaving it only
+   `sts:AssumeRole` on `lit-admin` and the right to manage its own MFA device.
+3. When you need admin (step 1, `cdk deploy`, `deploy-web.sh`), get temporary
+   credentials:
+
+   ```bash
+   aws sts assume-role --role-arn arn:aws:iam::<account-id>:role/lit-admin \
+     --role-session-name admin --serial-number <mfa-device-arn> --token-code <6 digits>
+   ```
+
+   Export the returned `AccessKeyId`, `SecretAccessKey` and `SessionToken` as
+   `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` in that
+   shell only.
+
+### Variant B: hardware security key
+
+A hardware key does not work with the CLI's `--token-code`. Do admin work from
+the console, or use IAM Identity Center (`aws sso login`) with the key
+registered there. Run `cdk deploy` and `deploy-web.sh` from an Identity Center
+profile.
+
+### Then
+
+Only after an admin action has succeeded through the MFA path:
+
+```bash
+aws iam list-access-keys --user-name funandgames
+aws iam delete-access-key --user-name funandgames --access-key-id <old key id>
+```
+
+Verify: `aws iam list-access-keys --user-name funandgames` lists no keys, and
+the MFA path still deploys.
+
+Once the admin key is gone you may make `lit-publisher` the default profile
+(`export AWS_PROFILE=lit-publisher` in your shell rc) so the plain
+`scripts/publish-new.sh` works. Until then, prefix it as in step 7.
+
+## 5. Root checks (Jay; Claude can read the report if asked)
+
+1. Console, sign in as root, Security credentials: MFA must be enabled and
+   there must be no root access keys.
+2. Cross-check with the credential report:
+
+   ```bash
+   aws iam generate-credential-report
+   aws iam get-credential-report --query Content --output text | base64 -d | head -2
+   ```
+
+   In the `<root_account>` row, `mfa_active` must be `true`, and
+   `access_key_1_active` and `access_key_2_active` must be `false`.
+
+Report the result back. If root MFA is off or a root key exists, fix that before
+step 6. Root MFA is the control that matters for whole-account loss (see the
+README's residual risks).
+
+## 6. Migrate (Claude runs; deletion needs Jay's OK)
+
+Prerequisites: steps 1 to 4 done, `config.yaml` has `books_bucket` and
+`site_bucket` set, and `library_root` points at the existing local library.
+Run as `lit-publisher`:
+
+```bash
+cd ~/projects/ebook-share/indexer
+export AWS_PROFILE=lit-publisher
+PY=.venv/bin/python
+```
+
+1. **Dry run.** Reports what would be uploaded and writes nothing:
+
+   ```bash
+   $PY -m ebook_indexer migrate --config ../config.yaml
+   ```
+
+   Read `matched`, `uploaded`, `mismatched_reuploaded` and `extra_in_s3`.
+   `extra_in_s3` keys are listed and never deleted.
+2. **Apply.** Uploads missing files and writes `manifest/library.json`. It
+   refuses if a manifest already exists:
+
+   ```bash
+   $PY -m ebook_indexer migrate --config ../config.yaml --apply
+   ```
+
+   A multi-GB upload that is interrupted leaves the local file and no manifest
+   entry; re-run the same command.
+3. **Verify.** The catalogue built from the manifest must equal the one built
+   from disk. It must print `catalogues match (<n> books)` and exit 0. Any
+   `difference(s)` line means stop and investigate:
+
+   ```bash
+   $PY -m ebook_indexer verify-migration --config ../config.yaml
+   ```
+4. **Index and publish from the manifest.** `index` refuses (exit 2) if the
+   manifest is missing or empty, so it cannot publish an empty catalogue:
+
+   ```bash
+   $PY -m ebook_indexer index --config ../config.yaml
+   $PY -m ebook_indexer publish --config ../config.yaml
+   ```
+
+   Then open the site and confirm the book count and a download.
+5. **Restore drill.** This is the real test that restore works. It uses one
+   tiny throwaway object. Its versions stay under Object Lock for 30 days, so
+   the bytes are tiny but cannot be deleted early.
+
+   ```bash
+   KEY=books/_restore-drill/drill.txt
+   printf 'original' > /tmp/drill-orig.txt
+   SHA=$(sha256sum /tmp/drill-orig.txt | cut -d' ' -f1)
+   aws s3api put-object --bucket "$BOOKS" --key "$KEY" --body /tmp/drill-orig.txt \
+     --checksum-algorithm SHA256 --metadata sha256="$SHA"
+   sleep 5; BEFORE=$(date -u +%Y-%m-%dT%H:%M:%SZ); sleep 5     # note the time
+   printf 'overwritten' > /tmp/drill-new.txt
+   aws s3api put-object --bucket "$BOOKS" --key "$KEY" --body /tmp/drill-new.txt \
+     --checksum-algorithm SHA256 --metadata sha256=changed
+   $PY -m ebook_indexer restore --config ../config.yaml --to "$BEFORE"           # dry run
+   ```
+
+   The plan must include a `copy-forward books/_restore-drill/drill.txt <version>` line
+   for the drill key. Real keys appear in the plan only if they changed since
+   `$BEFORE`, which should be none. Check that no line says `delete-marker`
+   for a real book and that there is no manifest warning. Then:
+
+   ```bash
+   $PY -m ebook_indexer restore --config ../config.yaml --to "$BEFORE" --apply
+   aws s3api head-object --bucket "$BOOKS" --key "$KEY" --query Metadata.sha256 --output text
+   echo "$SHA"
+   ```
+
+   The two values must be identical. Then clean up the current version. The
+   drill key is not in the manifest, so `remove` would not find it; use
+   `delete-object` without a version id (this adds a delete marker, and the old
+   versions stay locked for 30 days):
+
+   ```bash
+   aws s3api delete-object --bucket "$BOOKS" --key "$KEY"
+   rm /tmp/drill-orig.txt /tmp/drill-new.txt
+   ```
+6. **Delete the local bundle folders: needs Jay's explicit OK.** Do not run
+   this step on a general "go ahead" from earlier. Ask first, naming the
+   folders. Preconditions: `verify-migration` printed `catalogues match`, the
+   site shows the full library, and the restore drill passed.
+
+   - Delete: the bundle folders under `~/projects/ebooks` (the library files
+     that were uploaded).
+   - Keep: `~/projects/ebooks/.claude/` and `~/projects/ebooks/.playwright-mcp/`,
+     the inbox directory (`inbox_root`), `config.yaml`, `metadata/`, and
+     everything in the repo.
+
+   List what would go before removing anything (`ls -la ~/projects/ebooks`), and
+   remove folder by folder, not with a glob over the directory.
+
+   After this, unset or comment out `library_root` in `config.yaml`; it is only
+   for `migrate` and `verify-migration`.
+
+## 7. Day-to-day
+
+Everything runs as `lit-publisher`.
+
+**Add books.** Drop the bundle folders into the inbox (`inbox_root` in
+`config.yaml`), then:
+
+```bash
+AWS_PROFILE=lit-publisher scripts/publish-new.sh
+```
+
+It runs `ingest` (uploads to S3, records the manifest, empties the inbox only
+after the manifest is saved), `index`, `publish`, the new-books notification
+and `scripts/backup.sh`. If `ingest` reports a `likely replacement`, check it
+and use `remove` for the old copy.
+
+**Remove a book.** Use the book id or its `rel_path` from the manifest:
+
+```bash
+cd indexer
+AWS_PROFILE=lit-publisher .venv/bin/python -m ebook_indexer remove --config ../config.yaml <book-id-or-rel-path>
+AWS_PROFILE=lit-publisher ../scripts/publish-new.sh
+```
+
+`remove` deletes only the current object, which leaves a delete marker, and
+drops the entry from the manifest. It never deletes a version. The old version is
+recoverable for 30 days. If it reports `manifest conflict`, the S3 delete may
+already have happened; re-run it.
+
+**Roll back to a point in time.** Dry run first, then apply, then republish:
+
+```bash
+cd indexer
+AWS_PROFILE=lit-publisher .venv/bin/python -m ebook_indexer restore --config ../config.yaml --to 2026-12-01T09:00:00Z
+AWS_PROFILE=lit-publisher .venv/bin/python -m ebook_indexer restore --config ../config.yaml --to 2026-12-01T09:00:00Z --apply
+AWS_PROFILE=lit-publisher ../scripts/publish-new.sh
+```
+
+`--to` must carry a timezone. A `delete-marker` line for
+`manifest/library.json` and the warning "this plan hides the manifest" mean the
+time is before the library existed: do not apply. Restore only reaches
+versions that still exist (30 days for the books bucket).
+
+**Admin-only work.** `cdk deploy`, `scripts/deploy-web.sh` and enabling or
+changing Object Lock need admin credentials (step 4), not `lit-publisher`.
