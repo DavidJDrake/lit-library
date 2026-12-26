@@ -142,7 +142,7 @@ name as above, with `starts_with(LogicalResourceId,'BackupFn')`:
 aws cloudformation describe-stack-resources --stack-name <stack-name> \
   --query "StackResources[?ResourceType=='AWS::Lambda::Function' && starts_with(LogicalResourceId,'BackupFn')].PhysicalResourceId" \
   --output text
-aws lambda invoke --function-name <name> /tmp/backup-out.json && cat /tmp/backup-out.json
+aws lambda invoke --cli-read-timeout 330 --function-name <name> /tmp/backup-out.json && cat /tmp/backup-out.json   # 5-min function; avoids a CLI retry re-running it
 aws logs tail /aws/lambda/<name> --since 5m
 ```
 
@@ -444,13 +444,8 @@ PY=.venv/bin/python
      --checksum-algorithm SHA256 --metadata sha256="$SHA" --storage-class INTELLIGENT_TIERING
    # BEFORE comes from S3's clock, not the local one (WSL2 clocks drift):
    # the first put's LastModified plus one second.
-   BEFORE=$(python3 - "$(aws s3api head-object --bucket "$BOOKS" --key "$KEY" --query LastModified --output text)" <<'PY'
-import sys
-from datetime import datetime, timedelta, timezone
-t = datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00")).astimezone(timezone.utc)
-print((t + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
-PY
-   )
+   LM=$(aws s3api head-object --bucket "$BOOKS" --key "$KEY" --query LastModified --output text)
+   BEFORE=$(python3 -c 'import sys,datetime as d; t=d.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00")).astimezone(d.timezone.utc); print((t+d.timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$LM")
    echo "BEFORE=$BEFORE"; sleep 5                           # the overwrite must land after BEFORE
    printf 'overwritten' > /tmp/drill-new.bin
    aws s3api put-object --bucket "$BOOKS" --key "$KEY" --body /tmp/drill-new.bin \
@@ -467,7 +462,8 @@ PY
    $PY -m ebook_indexer restore --config ../config.yaml --to "$BEFORE" --apply
    aws s3api head-object --bucket "$BOOKS" --key "$KEY" --query '[Metadata.sha256,StorageClass,ContentLength]' --output text
    echo "$SHA"
-   aws s3api get-object-attributes --bucket "$BOOKS" --key "$KEY" --object-attributes Checksum ObjectParts
+   # GetObjectAttributes is not in lit-publisher's policy; run this one check as admin.
+   AWS_PROFILE=lit-admin aws s3api get-object-attributes --bucket "$BOOKS" --key "$KEY" --object-attributes Checksum ObjectParts
    ```
 
    Check all of these: the metadata sha256 equals `$SHA`; `StorageClass` is
