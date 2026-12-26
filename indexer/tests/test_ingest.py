@@ -39,6 +39,7 @@ class FakeS3:
         self.uploads = []
         self.fail_upload_keys = set()
         self.corrupt_metadata = False
+        self.fail_manifest_puts = 0
         self._n = 0
 
     def upload_file(self, Filename, Bucket, Key, ExtraArgs=None):
@@ -68,6 +69,9 @@ class FakeS3:
         return {"Body": _Body(body), "ETag": etag}
 
     def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **kw):
+        if Key == MANIFEST_KEY and self.fail_manifest_puts:
+            self.fail_manifest_puts -= 1
+            raise _err("InternalError", 500, "PutObject")
         current = self.objects.get((Bucket, Key))
         if IfNoneMatch == "*" and current is not None:
             raise _err("PreconditionFailed", 412, "PutObject")
@@ -198,6 +202,7 @@ def test_manifest_conflict_aborts_and_keeps_file(tmp_path):
         ingest_inbox(tmp_path, s3, BUCKET, m, TODAY)
     assert p1.exists() and p2.exists()
     assert load_manifest(s3, BUCKET).entries == {}
+    assert m.entries == {}
 
 
 def test_unicode_names_round_trip(tmp_path):
@@ -232,3 +237,38 @@ def test_cover_thumbnail_stored(tmp_path, monkeypatch):
     ingest_inbox(tmp_path, s3, BUCKET, m, TODAY)
     assert s3.objects[(BUCKET, f"manifest/covers/{sha(b'1')}.webp")][0] == b"WEBP"
     assert m.entries["B/a.epub"].meta["has_cover"] is True
+
+
+def test_generic_save_failure_rolls_back_and_continues(tmp_path):
+    s3, m = fresh()
+    p1 = put(tmp_path, "B/a.epub", b"1")
+    p2 = put(tmp_path, "B/b.epub", b"2")
+    s3.fail_manifest_puts = 1
+    report = ingest_inbox(tmp_path, s3, BUCKET, m, TODAY)
+    assert [r for r, _ in report.failed] == ["B/a.epub"]
+    assert p1.exists() and not p2.exists()
+    assert list(m.entries) == ["B/b.epub"]
+    assert list(load_manifest(s3, BUCKET).entries) == ["B/b.epub"]
+    assert report.added == ["B/b.epub"]
+
+
+def test_symlinked_files_are_skipped_and_targets_survive(tmp_path):
+    s3, m = fresh()
+    lib = tmp_path / "lib"
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    t_new = put(lib, "n.epub", b"new")
+    t_dup = put(lib, "d.epub", b"dup")
+    put(inbox, "B/real.epub", b"dup")
+    ingest_inbox(inbox, s3, BUCKET, m, TODAY)  # records sha of b"dup"
+    (inbox / "B").mkdir(exist_ok=True)
+    (inbox / "B/link_new.epub").symlink_to(t_new)
+    (inbox / "B/link_dup.epub").symlink_to(t_dup)
+    n = len(s3.uploads)
+    report = ingest_inbox(inbox, s3, BUCKET, m, TODAY)
+    assert sorted(report.failed) == [
+        ("B/link_dup.epub", "symlink: not ingested"),
+        ("B/link_new.epub", "symlink: not ingested")]
+    assert t_new.read_bytes() == b"new" and t_dup.read_bytes() == b"dup"
+    assert len(s3.uploads) == n and report.duplicates == []
+    assert list(m.entries) == ["B/real.epub"]

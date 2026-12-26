@@ -76,16 +76,28 @@ def _remove_empty_dirs(root: Path) -> None:
             pass
 
 
+def _safe_unlink(inbox: Path, rel_path: str) -> None:
+    """Unlink inbox/rel_path itself (never a symlink target), and only inside the inbox."""
+    path = inbox / rel_path
+    if path.is_symlink() or not path.resolve().is_relative_to(inbox.resolve()):
+        raise ValueError(f"refusing to delete outside the inbox: {rel_path}")
+    path.unlink()
+
+
 def ingest_inbox(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) -> IngestReport:
     report = IngestReport()
     by_sha = manifest.by_sha256()
     for f in scan_library(inbox):
+        link = inbox / f.rel_path
+        if link.is_symlink() or link.resolve() != f.path:
+            report.failed.append((f.rel_path, "symlink: not ingested"))
+            continue
         try:
             sha = _sha256_file(f.path)
             dup = by_sha.get(sha)
             if dup is not None:
                 report.duplicates.append((f.rel_path, dup.rel_path))
-                f.path.unlink()
+                _safe_unlink(inbox, f.rel_path)
                 continue
 
             meta = extract_file(f)
@@ -132,6 +144,6 @@ def ingest_inbox(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) -
         by_sha[sha] = entry
         if replacing:
             report.likely_replacements.append((f.rel_path, replacing))
-        f.path.unlink()  # only after save_manifest succeeded
+        _safe_unlink(inbox, f.rel_path)  # only after save_manifest succeeded
     _remove_empty_dirs(inbox)
     return report
