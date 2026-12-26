@@ -1,5 +1,6 @@
 """One-off migration of the local library into S3 and the manifest, with ETag parity checks."""
 import hashlib
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -76,8 +77,10 @@ def _manifest_exists(s3, bucket: str) -> bool:
 
 def migrate(root: Path, s3, bucket: str, hash_cache: HashCache, today: str, apply: bool,
             added_path: Path | None = None) -> ParityReport:
-    if apply and _manifest_exists(s3, bucket):  # fail before moving any data
-        raise ManifestConflict(f"s3://{bucket}/{MANIFEST_KEY} already exists; refusing to overwrite")
+    if _manifest_exists(s3, bucket):
+        if apply:  # fail before moving any data
+            raise ManifestConflict(f"s3://{bucket}/{MANIFEST_KEY} already exists; refusing to overwrite")
+        print("note: a manifest already exists; --apply will refuse", file=sys.stderr)
     added = read_json_or(added_path, {}) if added_path else {}
 
     manifest = Manifest()
@@ -101,7 +104,9 @@ def migrate(root: Path, s3, bucket: str, hash_cache: HashCache, today: str, appl
 
     report = ParityReport()
     remote = _list_books(s3, bucket)
-    for key in sorted(local):
+    for n, key in enumerate(sorted(local), 1):
+        if n % 100 == 0:
+            print(f"parity: {n}/{len(local)} files", file=sys.stderr)
         path = local[key]
         rel_path = key[len("books/"):]
         got = remote.get(key)

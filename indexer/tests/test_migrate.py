@@ -129,3 +129,48 @@ def test_cli_migrate_then_verify_matches_and_detects_drift(tmp_path, make_epub, 
 
 def test_cli_migrate_requires_library_root(tmp_path, fake):
     assert main(["migrate", "--config", str(write_config(tmp_path))]) == 2
+
+
+def test_expected_etag_boundaries(tmp_path):
+    f = tmp_path / "b.bin"
+    f.write_bytes(b"")
+    assert expected_etag(f) == hashlib.md5(b"").hexdigest()
+    f.write_bytes(b"\1" * (8 * MiB - 1))
+    assert expected_etag(f) == hashlib.md5(b"\1" * (8 * MiB - 1)).hexdigest()
+    f.write_bytes(b"\1" * (8 * MiB))
+    assert expected_etag(f) == hashlib.md5(hashlib.md5(b"\1" * (8 * MiB)).digest()).hexdigest() + "-1"
+
+
+def _big_lib(tmp_path):
+    root = tmp_path / "biglib"
+    big = root / "Fiction" / "PDF" / "big.zip"
+    big.parent.mkdir(parents=True)
+    big.write_bytes(b"\0" * (9 * MiB))
+    return root, big, "books/Fiction/PDF/big.zip"
+
+
+def test_migrate_multipart_etag_matches(tmp_path):
+    root, big, key = _big_lib(tmp_path)
+    s3 = FakeS3()
+    s3.objects[(BUCKET, key)] = (big.read_bytes(), f'"{expected_etag(big)}"')
+    report = _run(root, s3, tmp_path, apply=True)
+    assert report.matched == 1 and not report.uploaded and not report.mismatched_reuploaded
+    assert not s3.uploads
+
+
+def test_migrate_multipart_etag_mismatch_reuploaded(tmp_path):
+    root, big, key = _big_lib(tmp_path)
+    s3 = FakeS3()
+    s3.objects[(BUCKET, key)] = (big.read_bytes(), '"abc-2"')
+    report = _run(root, s3, tmp_path, apply=True)
+    assert report.matched == 0 and report.mismatched_reuploaded == ["Fiction/PDF/big.zip"]
+    assert s3.uploads == [key]
+
+
+def test_progress_and_existing_manifest_note_on_stderr(tmp_path, make_epub, fake, capsys):
+    root = _lib(tmp_path, make_epub)
+    cfg = write_config(tmp_path, root)
+    fake.put_object(Bucket=BUCKET, Key=MANIFEST_KEY, Body=b'{"version":1,"entries":[]}')
+    assert main(["migrate", "--config", str(cfg)]) == 0
+    err = capsys.readouterr().err
+    assert "a manifest already exists; --apply will refuse" in err
