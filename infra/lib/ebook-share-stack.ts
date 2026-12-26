@@ -9,6 +9,7 @@ import type { InfraConfig } from "./config";
 import { Kindle } from "./kindle";
 import { Library } from "./library";
 import { Notifications } from "./notifications";
+import { Publisher } from "./publisher";
 import { Signing } from "./signing";
 import { Site } from "./site";
 import { Storage } from "./storage";
@@ -76,6 +77,12 @@ export class EbookShareStack extends Stack {
       config, siteBucket: storage.siteBucket, keyGroup: signing.keyGroup, apiDomainName,
       booksBucketDomainName: storage.booksBucket.bucketRegionalDomainName,
     });
+    const publisher = new Publisher(this, "Publisher", {
+      booksBucket: storage.booksBucket, siteBucket: storage.siteBucket, backupBucket: storage.backupBucket,
+      distributionId: site.distribution.distributionId,
+      notifyFnArn: notifications.fn.functionArn,
+      tableArns: [api.table.tableArn, library.table.tableArn],
+    });
 
     new CfnOutput(this, "SiteUrl", { value: site.url });
     new CfnOutput(this, "SiteBucketName", { value: storage.siteBucket.bucketName });
@@ -90,6 +97,7 @@ export class EbookShareStack extends Stack {
     new CfnOutput(this, "LibraryTable", { value: library.table.tableName });
     new CfnOutput(this, "SigningKeyPairId", { value: signing.publicKey.publicKeyId });
     new CfnOutput(this, "NotificationsFunctionName", { value: notifications.fn.functionName });
+    new CfnOutput(this, "PublisherUserName", { value: publisher.user.userName });
     new CfnOutput(this, "KindleSender", { value: config.kindleSender });
   }
 }
