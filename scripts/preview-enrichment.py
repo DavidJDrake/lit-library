@@ -33,7 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "indexer" / "src"))
 from ebook_indexer.config import load_config  # noqa: E402
 from ebook_indexer.enrich import Enricher  # noqa: E402
-from ebook_indexer.pipeline import build_books  # noqa: E402
+from ebook_indexer.hashes import HashCache  # noqa: E402
+from ebook_indexer.pipeline import build_books, records_from_disk  # noqa: E402
 
 FIELDS = ("title", "authors", "year", "publisher", "subjects", "description")
 
@@ -181,12 +182,11 @@ def main(argv: list[str] | None = None) -> int:
         offline=args.offline,
     )
     books, _covers = build_books(
-        root=cfg.library_root,
+        records_from_disk(cfg.library_root, HashCache(cfg.metadata_dir / "hashes.json")),
         overrides_path=cfg.metadata_dir / "overrides.yaml",
         added_path=cfg.metadata_dir / "added.json",
         enricher=enricher,
         limit=args.limit,
-        hash_cache_path=cfg.metadata_dir / "hashes.json",
         write_added=False,
         with_covers=False,
     )

@@ -7,7 +7,8 @@ from .catalog import write_outputs
 from .config import load_config
 from .enrich import Enricher
 from .grouping_report import render_report
-from .pipeline import build_books
+from .hashes import HashCache
+from .pipeline import build_books, records_from_disk
 from .publish import delete_book_objects, find_orphan_books, invalidate_catalog, publish_site, sync_books
 from .scan import scan_library
 
@@ -78,12 +79,11 @@ def main(argv: list[str] | None = None) -> int:
                 n = enricher.clear_failed_cache()
                 print(f"Cleared {n} failed enrichment cache entries for retry")
         books, covers = build_books(
-            root=cfg.library_root,
+            records_from_disk(cfg.library_root, HashCache(cfg.metadata_dir / "hashes.json")),
             overrides_path=cfg.metadata_dir / "overrides.yaml",
             added_path=cfg.metadata_dir / "added.json",
             enricher=enricher,
             limit=args.limit,
-            hash_cache_path=cfg.metadata_dir / "hashes.json",
         )
         catalog_path = write_outputs(books, covers, cfg.output_dir)
         n_covers = sum(1 for b in books if b.cover_url)
@@ -141,11 +141,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "grouping-report":
         captured: dict = {}
         books, _ = build_books(
-            root=cfg.library_root,
+            records_from_disk(cfg.library_root, HashCache(cfg.metadata_dir / "hashes.json")),
             overrides_path=cfg.metadata_dir / "overrides.yaml",
             added_path=cfg.metadata_dir / "added.json",
             enricher=Enricher(cfg.metadata_dir / "cache", offline=True),
-            hash_cache_path=cfg.metadata_dir / "hashes.json",
             write_added=False,
             with_covers=False,
             on_grouped=lambda grouping, changes: captured.update(grouping=grouping, changes=changes),

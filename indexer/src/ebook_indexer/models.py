@@ -4,7 +4,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class ScannedFile:
-    path: Path       # absolute path on disk
+    path: Path | None  # absolute path on disk; None for records read from the manifest
     rel_path: str    # posix-style, relative to library root
     bundle: str      # top-level folder name
     format: str      # epub | pdf | cbz | zip
@@ -22,6 +22,14 @@ class ExtractedMeta:
     year: int | None = None
     cover: bytes | None = None
     archive_kind: str | None = None  # for zips: comic | code | books | other
+
+
+@dataclass(frozen=True)
+class SourceRecord:
+    """One library file plus what is known about it, from disk or from the manifest."""
+    file: ScannedFile
+    meta: ExtractedMeta
+    sha256: str | None
 
 
 @dataclass
