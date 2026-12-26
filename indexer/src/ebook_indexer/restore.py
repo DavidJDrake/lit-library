@@ -55,7 +55,7 @@ def plan_restore(versions: list[dict], markers: list[dict], at: datetime) -> lis
         if current is None:
             continue
         past = [(i, is_m) for i, is_m in items if i["LastModified"] <= at]
-        target = max(past, key=lambda t: t[0]["LastModified"]) if past else None
+        target = max(past, key=lambda t: (t[0]["LastModified"], t[1])) if past else None  # tie: prefer the marker
         cur_item, cur_is_marker = current
         if target is None or target[1]:
             if not cur_is_marker:
@@ -66,21 +66,28 @@ def plan_restore(versions: list[dict], markers: list[dict], at: datetime) -> lis
                 actions.append(RestoreAction(key, "copy-forward", t_item["VersionId"]))
             elif t_item["VersionId"] != cur_item["VersionId"]:
                 etag, cur_etag = t_item.get("ETag"), cur_item.get("ETag")
+                # Optimisation only, and it fails open: a missing or differing ETag falls back to copying.
                 if not (etag and etag == cur_etag):  # a previous restore already put this content back
                     actions.append(RestoreAction(key, "copy-forward", t_item["VersionId"]))
     return actions
 
 
-def apply_restore(s3, bucket: str, actions) -> int:
+COPY_EXTRA_ARGS = {"StorageClass": "INTELLIGENT_TIERING", "ChecksumAlgorithm": "SHA256"}
+
+
+def apply_restore(s3, bucket: str, actions, on_applied=None) -> int:
     """Apply in order; stop at the first error with RestoreError(applied=n)."""
     applied = 0
     for a in actions:
         try:
             if a.action == "copy-forward":
-                s3.copy({"Bucket": bucket, "Key": a.key, "VersionId": a.version_id}, bucket, a.key)
+                s3.copy({"Bucket": bucket, "Key": a.key, "VersionId": a.version_id}, bucket, a.key,
+                        ExtraArgs=dict(COPY_EXTRA_ARGS))  # metadata is kept by the default COPY directive
             else:
                 s3.delete_object(Bucket=bucket, Key=a.key)  # no VersionId: adds a delete marker
         except Exception as exc:
             raise RestoreError(f"{a.action} {a.key} failed: {exc}", applied) from exc
         applied += 1
+        if on_applied:
+            on_applied(a)
     return applied

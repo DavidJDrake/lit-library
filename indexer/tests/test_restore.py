@@ -49,6 +49,12 @@ def test_target_marker_with_newer_version_gets_delete_marker():
     assert plan_restore(versions, markers, AT) == [RestoreAction("books/a.epub", "delete-marker", None)]
 
 
+def test_tie_between_version_and_marker_prefers_marker():
+    versions = [ver("books/a.epub", "v1", 3), ver("books/a.epub", "v2", 8, latest=True)]
+    markers = [marker("books/a.epub", "m1", 3)]
+    assert plan_restore(versions, markers, AT) == [RestoreAction("books/a.epub", "delete-marker", None)]
+
+
 def test_deleted_now_and_absent_at_target_no_action():
     markers = [marker("books/a.epub", "m1", 8, latest=True)]
     versions = [ver("books/a.epub", "v1", 7)]
@@ -72,13 +78,14 @@ def test_actions_sorted_by_key():
 
 class FakeS3:
     def __init__(self, fail_on=None):
-        self.copies, self.copy_object_calls, self.deletes = [], [], []
+        self.copies, self.copy_object_calls, self.deletes, self.copy_kwargs = [], [], [], []
         self.fail_on = fail_on
 
     def copy(self, CopySource, Bucket, Key, **kw):
         if Key == self.fail_on:
             raise RuntimeError("boom")
         self.copies.append((CopySource, Bucket, Key))
+        self.copy_kwargs.append(kw)
 
     def copy_object(self, **kw):
         self.copy_object_calls.append(kw)
@@ -97,6 +104,7 @@ def test_apply_uses_managed_copy_for_large_objects():
     s3 = FakeS3()
     assert apply_restore(s3, "bkt", ACTIONS) == 2
     assert s3.copies == [({"Bucket": "bkt", "Key": "books/a", "VersionId": "v1"}, "bkt", "books/a")]
+    assert s3.copy_kwargs == [{"ExtraArgs": {"StorageClass": "INTELLIGENT_TIERING", "ChecksumAlgorithm": "SHA256"}}]
     assert s3.copy_object_calls == []
 
 
@@ -181,3 +189,20 @@ def test_cli_apply_prints_publish_hint(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert len(fake.copies) == 1
     assert "Now run scripts/publish-new.sh to rebuild the site from the restored manifest." in out
+
+
+def test_cli_warns_when_plan_hides_manifest_and_splits_counts(tmp_path, monkeypatch, capsys):
+    fake = PagedS3([ver("manifest/library.json", "v1", 8, latest=True)], [])
+    patch_boto(monkeypatch, fake)
+    assert main(["restore", "--config", write_config(tmp_path), "--to", "2026-12-06T12:00:00Z"]) == 0
+    cap = capsys.readouterr()
+    assert "warning: this plan hides the manifest" in cap.err
+    assert "0 copy-forward, 1 delete-marker" in cap.out
+
+
+def test_cli_apply_prints_each_action(tmp_path, monkeypatch, capsys):
+    fake = PagedS3([ver("books/a", "v1", 1), ver("books/a", "v2", 8, latest=True)], [])
+    patch_boto(monkeypatch, fake)
+    main(["restore", "--config", write_config(tmp_path), "--to", "2026-12-06T12:00:00Z", "--apply"])
+    out = capsys.readouterr().out
+    assert "copy-forward books/a v1" in out and "1 copy-forward, 0 delete-marker" in out

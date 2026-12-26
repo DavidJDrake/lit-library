@@ -145,18 +145,26 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         versions, markers = list_all_versions(s3, cfg.books_bucket)
         actions = plan_restore(versions, markers, at)
+        def show(a):
+            print(f"{a.action} {a.key} {a.version_id}" if a.version_id else f"{a.action} {a.key}")
+
+        n_copy = sum(1 for a in actions if a.action == "copy-forward")
+        counts = f"{n_copy} copy-forward, {len(actions) - n_copy} delete-marker"
+        if any(a.key == "manifest/library.json" and a.action == "delete-marker" for a in actions):
+            print("warning: this plan hides the manifest \u2014 is --to before the library existed?",
+                  file=sys.stderr)
         if not args.apply:
             for a in actions:
-                print(f"{a.action} {a.key} {a.version_id}" if a.version_id else f"{a.action} {a.key}")
-            print(f"{len(actions)} action(s) planned; re-run with --apply to perform them")
+                show(a)
+            print(f"{counts} planned; re-run with --apply to perform them")
             return 0
         try:
-            n = apply_restore(s3, cfg.books_bucket, actions)
+            n = apply_restore(s3, cfg.books_bucket, actions, on_applied=show)
         except RestoreError as exc:
             print(f"restore failed after {exc.applied} of {len(actions)} action(s) applied: {exc}; "
                   "re-run to continue (the plan is recomputed)", file=sys.stderr)
             return 1
-        print(f"Applied {n} action(s).")
+        print(f"Applied {n} action(s): {counts}.")
         print("Now run scripts/publish-new.sh to rebuild the site from the restored manifest.")
         return 0
 
