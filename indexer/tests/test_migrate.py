@@ -174,3 +174,15 @@ def test_progress_and_existing_manifest_note_on_stderr(tmp_path, make_epub, fake
     assert main(["migrate", "--config", str(cfg)]) == 0
     err = capsys.readouterr().err
     assert "a manifest already exists; --apply will refuse" in err
+
+
+def test_progress_line_every_100_files(tmp_path, capsys):
+    root = tmp_path / "many"
+    (root / "Fiction" / "PDF").mkdir(parents=True)
+    for i in range(100):
+        (root / "Fiction" / "PDF" / f"f{i:03}.zip").write_bytes(b"%d" % i)
+    report = _run(root, FakeS3(), tmp_path, apply=False)
+    out = capsys.readouterr()
+    assert "parity: 100/100 files" in out.err
+    assert "parity:" not in out.out
+    assert len(report.uploaded) == 100
