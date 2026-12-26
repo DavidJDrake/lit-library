@@ -64,7 +64,7 @@ describe("extendBucket", () => {
       PutObjectRetentionCommand: () => ({}),
     });
     const r = await extendBucket(s3, { bucket: "B", prefixes: ["books/"] }, now);
-    expect(r).toEqual({ scanned: 2, extended: 1, skippedMarkers: 1, failed: 0, notChecked: 0, lockEnabled: true });
+    expect(r).toEqual({ scanned: 2, extended: 1, skippedMarkers: 1, failed: 0, notChecked: 0, lockEnabled: true, listingIncomplete: false });
     const puts = calls.filter((c) => c.name === "PutObjectRetentionCommand");
     expect(puts).toHaveLength(1);
     expect(puts[0].input).toMatchObject({ Bucket: "B", Key: "books/a", VersionId: "1",

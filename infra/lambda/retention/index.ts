@@ -6,7 +6,7 @@ import { planExtensions } from "./extend";
 
 export interface Target { bucket: string; prefixes: string[] }
 export interface BucketResult {
-  scanned: number; extended: number; skippedMarkers: number; failed: number; notChecked: number; lockEnabled: boolean;
+  scanned: number; extended: number; skippedMarkers: number; failed: number; notChecked: number; lockEnabled: boolean; listingIncomplete: boolean;
 }
 export interface RunContext { getRemainingTimeInMillis(): number }
 type Client = { send: S3Client["send"] };
@@ -37,7 +37,7 @@ async function lockEnabled(s3: Client, bucket: string): Promise<boolean> {
 export async function extendBucket(
   s3: Client, target: Target, now: Date, ctx: RunContext = { getRemainingTimeInMillis: () => Infinity },
 ): Promise<BucketResult> {
-  const result: BucketResult = { scanned: 0, extended: 0, skippedMarkers: 0, failed: 0, notChecked: 0, lockEnabled: true };
+  const result: BucketResult = { scanned: 0, extended: 0, skippedMarkers: 0, failed: 0, notChecked: 0, lockEnabled: true, listingIncomplete: false };
   if (!(await lockEnabled(s3, target.bucket))) {
     // Object Lock is switched on by hand after deploy; earlier runs are expected to land here.
     console.log(`object lock not enabled on ${target.bucket}; skipping`);
@@ -50,7 +50,7 @@ export async function extendBucket(
     let keyMarker: string | undefined;
     let versionMarker: string | undefined;
     do {
-      if (outOfTime()) return result;
+      if (outOfTime()) { result.listingIncomplete = true; return result; }
       const page = await s3.send(new ListObjectVersionsCommand({
         Bucket: target.bucket, Prefix: prefix, KeyMarker: keyMarker, VersionIdMarker: versionMarker,
       }));
@@ -92,36 +92,50 @@ const s3 = new S3Client({});
 
 // Per-object and per-bucket failures are counted and the run continues; it throws at the
 // end if anything failed or time ran out, so the Errors alarm still fires.
-export async function handler(_event?: unknown, ctx: RunContext = { getRemainingTimeInMillis: () => Infinity }, client: Client = s3): Promise<{ ok: true }> {
-  const raw = process.env.TARGETS;
-  if (!raw) throw new Error("TARGETS is not set");
-  const targets = JSON.parse(raw) as Target[];
-  const now = new Date();
-  let failed = 0;
-  let notChecked = 0;
-  let deadline = false;
-  for (const t of targets) {
-    if (ctx.getRemainingTimeInMillis() < MIN_REMAINING_MS) {
-      deadline = true;
-      console.log(`deadline reached; bucket ${t.bucket} not started`);
-      failed++;
-      continue;
+// Lambda calls handlers as (event, context, callback), so the client must not be a parameter
+// of the exported handler; makeHandler injects it for tests.
+export function makeHandler(client: Client) {
+  return async function handler(
+    _event?: unknown, ctx: RunContext = { getRemainingTimeInMillis: () => Infinity },
+  ): Promise<{ ok: true }> {
+    const raw = process.env.TARGETS;
+    if (!raw) throw new Error("TARGETS is not set");
+    const targets = JSON.parse(raw) as Target[];
+    const now = new Date();
+    let failed = 0;
+    let notChecked = 0;
+    let deadline = false;
+    let incomplete = false;
+    for (const t of targets) {
+      if (ctx.getRemainingTimeInMillis() < MIN_REMAINING_MS) {
+        deadline = true;
+        console.log(`deadline reached; bucket ${t.bucket} not started`);
+        failed++;
+        continue;
+      }
+      try {
+        const r = await extendBucket(client, t, now, ctx);
+        logEvent("retention.bucket", {
+          bucket: t.bucket, scanned: r.scanned, extended: r.extended, skippedMarkers: r.skippedMarkers,
+          failed: r.failed, notChecked: r.notChecked, lockEnabled: r.lockEnabled,
+        });
+        failed += r.failed;
+        notChecked += r.notChecked;
+        if (r.listingIncomplete) incomplete = true;
+        if (r.notChecked > 0 || r.listingIncomplete) deadline = true;
+      } catch (e) {
+        failed++;
+        logEvent("retention.bucket_failed", { bucket: t.bucket, error: String((e as Error).message ?? e) });
+      }
     }
-    try {
-      const r = await extendBucket(client, t, now, ctx);
-      logEvent("retention.bucket", {
-        bucket: t.bucket, scanned: r.scanned, extended: r.extended, skippedMarkers: r.skippedMarkers,
-        failed: r.failed, lockEnabled: r.lockEnabled,
-      });
-      failed += r.failed;
-      notChecked += r.notChecked;
-      if (r.notChecked > 0 || ctx.getRemainingTimeInMillis() < MIN_REMAINING_MS) deadline = true;
-    } catch (e) {
-      failed++;
-      logEvent("retention.bucket_failed", { bucket: t.bucket, error: String((e as Error).message ?? e) });
+    if (deadline) {
+      console.log(`deadline reached; ${notChecked} objects not checked${incomplete ? " (listing incomplete)" : ""}`);
     }
-  }
-  if (deadline) console.log(`deadline reached; ${notChecked} objects not checked`);
-  if (failed > 0 || deadline) throw new Error(`retention incomplete: ${failed} failures${deadline ? ", deadline reached" : ""}`);
-  return { ok: true };
+    if (failed > 0 || deadline) {
+      throw new Error(`retention incomplete: ${failed} failures${deadline ? ", deadline reached" : ""}`);
+    }
+    return { ok: true };
+  };
 }
+
+export const handler = makeHandler(s3);

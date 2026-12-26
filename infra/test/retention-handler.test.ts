@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { handler } from "../lambda/retention/index";
+import { makeHandler } from "../lambda/retention/index";
 
 const named = (name: string) => Object.assign(new Error(name), { name });
 const lockOn = { ObjectLockConfiguration: { ObjectLockEnabled: "Enabled" } };
@@ -16,18 +16,19 @@ function client(fn: (name: string, input: any) => unknown) {
 }
 
 describe("handler", () => {
+
   beforeEach(() => { vi.spyOn(console, "log").mockImplementation(() => {}); });
   afterEach(() => { vi.restoreAllMocks(); delete process.env.TARGETS; });
 
   it("throws when TARGETS is missing", async () => {
     delete process.env.TARGETS;
-    await expect(handler({}, ctx(), client(() => ({})).c)).rejects.toThrow("TARGETS is not set");
+    await expect(makeHandler(client(() => ({})).c)({}, ctx())).rejects.toThrow("TARGETS is not set");
   });
 
   it("parses TARGETS and processes buckets in order", async () => {
     process.env.TARGETS = JSON.stringify([{ bucket: "books", prefixes: ["books/"] }, { bucket: "bk", prefixes: [] }]);
     const { c, calls } = client((n) => n === "GetObjectLockConfigurationCommand" ? lockOn : { Versions: [] });
-    await expect(handler({}, ctx(), c)).resolves.toEqual({ ok: true });
+    await expect(makeHandler(c)({}, ctx())).resolves.toEqual({ ok: true });
     const lists = calls.filter((x) => x.name === "ListObjectVersionsCommand");
     expect(lists.map((l) => l.input.Bucket)).toEqual(["books", "bk"]);
     expect(lists[0].input.Prefix).toBe("books/");
@@ -41,7 +42,7 @@ describe("handler", () => {
       if (n === "GetObjectRetentionCommand") { if (i.Bucket === "books") throw named("InternalError"); throw named("NoSuchObjectLockConfiguration"); }
       return {};
     });
-    await expect(handler({}, ctx(), c)).rejects.toThrow("1 failures");
+    await expect(makeHandler(c)({}, ctx())).rejects.toThrow("1 failures");
     expect(calls.some((x) => x.name === "PutObjectRetentionCommand" && x.input.Bucket === "bk")).toBe(true);
   });
 
@@ -51,14 +52,14 @@ describe("handler", () => {
       if (n === "GetObjectLockConfigurationCommand") { if (i.Bucket === "books") throw named("AccessDenied"); return lockOn; }
       return { Versions: [] };
     });
-    await expect(handler({}, ctx(), c)).rejects.toThrow("1 failures");
+    await expect(makeHandler(c)({}, ctx())).rejects.toThrow("1 failures");
     expect(calls.some((x) => x.name === "ListObjectVersionsCommand" && x.input.Bucket === "bk")).toBe(true);
   });
 
   it("stops and throws when under 60s remain", async () => {
     process.env.TARGETS = JSON.stringify([{ bucket: "books", prefixes: [] }]);
     const { c, calls } = client(() => ({}));
-    await expect(handler({}, ctx(30_000), c)).rejects.toThrow("deadline reached");
+    await expect(makeHandler(c)({}, ctx(30_000))).rejects.toThrow("deadline reached");
     expect(calls).toHaveLength(0);
     expect(console.log).toHaveBeenCalledWith(expect.stringContaining("deadline reached"));
   });
@@ -73,7 +74,29 @@ describe("handler", () => {
       listed = true;
       return { Versions: [{ Key: "a", VersionId: "1", IsLatest: true }, { Key: "b", VersionId: "1", IsLatest: true }] };
     });
-    await expect(handler({}, timed, c)).rejects.toThrow("deadline reached");
+    await expect(makeHandler(c)({}, timed)).rejects.toThrow("deadline reached");
     expect(console.log).toHaveBeenCalledWith("deadline reached; 2 objects not checked");
+  });
+
+  it("flags an incomplete listing when the deadline hits between pages", async () => {
+    process.env.TARGETS = JSON.stringify([{ bucket: "books", prefixes: [] }]);
+    let pages = 0;
+    const timed = { getRemainingTimeInMillis: () => (pages >= 1 ? 1_000 : 900_000) };
+    const { c } = client((n) => {
+      if (n === "GetObjectLockConfigurationCommand") return lockOn;
+      pages++;
+      return { Versions: [], IsTruncated: true, NextKeyMarker: "k", NextVersionIdMarker: "v" };
+    });
+    await expect(makeHandler(c)({}, timed)).rejects.toThrow("deadline reached");
+    expect(console.log).toHaveBeenCalledWith("deadline reached; 0 objects not checked (listing incomplete)");
+  });
+
+  it("uses the injected client, not Lambda's third (callback) argument", async () => {
+    process.env.TARGETS = JSON.stringify([{ bucket: "books", prefixes: [] }]);
+    const { c, calls } = client((n) => n === "GetObjectLockConfigurationCommand" ? lockOn : { Versions: [] });
+    const callback = () => {};
+    const h = makeHandler(c) as (...a: unknown[]) => Promise<unknown>;
+    await expect(h({}, ctx(), callback)).resolves.toEqual({ ok: true });
+    expect(calls.length).toBeGreaterThan(0);
   });
 });
