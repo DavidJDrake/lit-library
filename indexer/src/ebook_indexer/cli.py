@@ -1,7 +1,7 @@
 import argparse
 import os
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from botocore.exceptions import ClientError
@@ -17,6 +17,7 @@ from .manifest import Manifest, ManifestConflict, ManifestMissing, cover_key, lo
 from .pipeline import build_books, records_from_disk, records_from_manifest
 from .publish import invalidate_catalog, publish_site
 from .remove import remove_items
+from .restore import RestoreError, apply_restore, list_all_versions, plan_restore
 
 OVERRIDES_STUB = """\
 # Manual metadata overrides. Keyed by book id (from catalog.json).
@@ -107,6 +108,14 @@ def main(argv: list[str] | None = None) -> int:
         "verify-migration", help="check the catalogue built from the manifest equals the one from disk")
     p_verify.add_argument("--config", required=True, type=Path)
 
+    p_restore = sub.add_parser(
+        "restore", help="roll the books bucket back to a point in time by copying versions forward")
+    p_restore.add_argument("--config", required=True, type=Path)
+    p_restore.add_argument("--to", required=True, dest="to",
+                           help="ISO-8601 timestamp with a timezone, e.g. 2026-12-01T09:00:00Z")
+    p_restore.add_argument("--apply", action="store_true",
+                           help="perform the restore (default: print the plan)")
+
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
 
@@ -115,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     s3 = None
-    if args.command in ("index", "ingest", "remove", "grouping-report", "migrate", "verify-migration"):
+    if args.command in ("index", "ingest", "remove", "grouping-report", "migrate", "verify-migration", "restore"):
         import boto3
 
         s3 = boto3.client("s3", region_name=cfg.aws_region)
@@ -123,6 +132,33 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in ("migrate", "verify-migration") and cfg.library_root is None:
         print("library_root must be set in config", file=sys.stderr)
         return 2
+
+    if args.command == "restore":
+        try:
+            at = datetime.fromisoformat(args.to)
+        except ValueError:
+            print(f"--to is not an ISO-8601 timestamp: {args.to}", file=sys.stderr)
+            return 2
+        if at.tzinfo is None:
+            print("--to needs a timezone (e.g. 2026-12-01T09:00:00Z or +10:00); "
+                  "restoring to the wrong hour is a silent error", file=sys.stderr)
+            return 2
+        versions, markers = list_all_versions(s3, cfg.books_bucket)
+        actions = plan_restore(versions, markers, at)
+        if not args.apply:
+            for a in actions:
+                print(f"{a.action} {a.key} {a.version_id}" if a.version_id else f"{a.action} {a.key}")
+            print(f"{len(actions)} action(s) planned; re-run with --apply to perform them")
+            return 0
+        try:
+            n = apply_restore(s3, cfg.books_bucket, actions)
+        except RestoreError as exc:
+            print(f"restore failed after {exc.applied} of {len(actions)} action(s) applied: {exc}; "
+                  "re-run to continue (the plan is recomputed)", file=sys.stderr)
+            return 1
+        print(f"Applied {n} action(s).")
+        print("Now run scripts/publish-new.sh to rebuild the site from the restored manifest.")
+        return 0
 
     if args.command == "migrate":
         try:
