@@ -82,24 +82,38 @@ inside 30 days. Noncurrent versions are not extended; they expire as the
 lifecycle rules say (30 days on the books bucket, 90 on the backup bucket).
 
 Lock the existing versions now instead of waiting up to a week. Invoke the
-retention Lambda once (admin). The stack has no output for it, so find its name:
+retention Lambda once (admin). The stack has no output for it, so find its name.
+The filter uses `starts_with(..., 'RetentionFn')` because CDK also adds a
+`LogRetention<hash>` helper function whose logical ID contains "Retention":
 
 ```bash
 aws cloudformation describe-stack-resources --stack-name <stack-name> \
-  --query "StackResources[?ResourceType=='AWS::Lambda::Function' && contains(LogicalResourceId,'Retention')].PhysicalResourceId" \
+  --query "StackResources[?ResourceType=='AWS::Lambda::Function' && starts_with(LogicalResourceId,'RetentionFn')].PhysicalResourceId" \
   --output text
-aws lambda invoke --function-name <name from above> /tmp/retention-out.json && cat /tmp/retention-out.json
 ```
 
-(`<stack-name>` is the top-level key in `infra/outputs.json`.) The run can take
-several minutes. Then check one key:
+(`<stack-name>` is the top-level key in `infra/outputs.json`.) It must print
+exactly one name. The function can run up to 15 minutes, longer than the CLI's
+60 second read timeout (which would retry and invoke it again), so invoke it
+asynchronously and watch the logs:
 
 ```bash
-KEY=$(aws s3api list-objects-v2 --bucket "$BOOKS" --prefix manifest/ --max-items 1 --query 'Contents[0].Key' --output text)
+aws lambda invoke --function-name <name> --invocation-type Event /tmp/retention-out.json
+aws logs tail /aws/lambda/<name> --follow
+```
+
+Wait for a `retention.bucket` log line for each bucket (a
+`retention.bucket_failed` or `retention.object_failed` line means something
+did not lock; read its error), then Ctrl-C. Then check one key:
+
+```bash
+KEY=$(aws s3api list-objects-v2 --bucket "$BOOKS" --prefix books/ --max-items 1 --query 'Contents[0].Key' --output text)
 aws s3api get-object-retention --bucket "$BOOKS" --key "$KEY"
 ```
 
-It must show `Mode: COMPLIANCE` and a `RetainUntilDate` about 37 days out.
+It must show `Mode: COMPLIANCE` and a `RetainUntilDate` about 37 days out. The
+existing library is already under `books/`; if the bucket is somehow empty,
+`KEY` is `None`, so skip this check and repeat it after step 6.
 
 ## 3. Create the publisher's access key (Jay)
 
@@ -116,7 +130,7 @@ It must show `Mode: COMPLIANCE` and a `RetainUntilDate` about 37 days out.
 
    ```ini
    [profile lit-publisher]
-   region = us-east-1
+   region = <region>
    credential_process = /home/jay/projects/ebook-share/scripts/aws-publisher-credentials.sh
    ```
 
@@ -170,7 +184,9 @@ b. **Create the role `lit-admin`.** Attach `AdministratorAccess`. Trust policy
    }
    ```
 
-c. **Add the profile.** In `~/.aws/config`, with `source_profile` naming the
+c. **Add the profile.** `<region>` is the stack's region: `region` in
+   `infra/config.local.json` (the CDK app deploys to it), which should equal
+   `aws_region` in `config.yaml`. In `~/.aws/config`, with `source_profile` naming the
    profile that holds the `funandgames` key (`default` if that is where it is).
    The CLI then asks for the MFA code itself and caches the session:
 
@@ -179,7 +195,7 @@ c. **Add the profile.** In `~/.aws/config`, with `source_profile` naming the
    role_arn = arn:aws:iam::<account-id>:role/lit-admin
    source_profile = default
    mfa_serial = <mfa-device-arn>
-   region = us-east-1
+   region = <region>
    ```
 
    Manual alternative, if you prefer explicit session credentials:
@@ -217,12 +233,21 @@ e. **Only after d passes, restrict `funandgames` and rotate its key.**
 
    (If you manage the MFA device from the CLI later, add the IAM self-service
    MFA actions then; the console works without them for an admin session.)
-   Then rotate: create a second access key for `funandgames`, put it in
+   Then rotate. Run these under `AWS_PROFILE=lit-admin`, because `funandgames`
+   can no longer manage IAM. A user may hold at most two access keys, so list
+   them first and delete any unused one before creating another:
+
+   ```bash
+   AWS_PROFILE=lit-admin aws iam list-access-keys --user-name funandgames
+   AWS_PROFILE=lit-admin aws iam create-access-key --user-name funandgames
+   ```
+
+   Put the new key in
    `~/.aws/credentials` under the `source_profile` (or behind `pass` and a
    `credential_process`), re-run step d with the new key, and only then:
 
    ```bash
-   aws iam delete-access-key --user-name funandgames --access-key-id <old key id>
+   AWS_PROFILE=lit-admin aws iam delete-access-key --user-name funandgames --access-key-id <old key id>
    ```
 f. **Verify the end state.**
 
@@ -261,7 +286,7 @@ e. **Gate:** only after d passes, delete the `funandgames` access key, and then
 
    ```bash
    aws iam list-access-keys --user-name funandgames
-   aws iam delete-access-key --user-name funandgames --access-key-id <key id>
+   aws iam delete-access-key --user-name funandgames --access-key-id <key id>   # run under AWS_PROFILE=lit-admin
    ```
 
    (Remove its console access, MFA device and attached policies before
