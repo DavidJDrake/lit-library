@@ -81,6 +81,26 @@ now + 37 days, so a delete issued today cannot destroy the current library
 inside 30 days. Noncurrent versions are not extended; they expire as the
 lifecycle rules say (30 days on the books bucket, 90 on the backup bucket).
 
+Lock the existing versions now instead of waiting up to a week. Invoke the
+retention Lambda once (admin). The stack has no output for it, so find its name:
+
+```bash
+aws cloudformation describe-stack-resources --stack-name <stack-name> \
+  --query "StackResources[?ResourceType=='AWS::Lambda::Function' && contains(LogicalResourceId,'Retention')].PhysicalResourceId" \
+  --output text
+aws lambda invoke --function-name <name from above> /tmp/retention-out.json && cat /tmp/retention-out.json
+```
+
+(`<stack-name>` is the top-level key in `infra/outputs.json`.) The run can take
+several minutes. Then check one key:
+
+```bash
+KEY=$(aws s3api list-objects-v2 --bucket "$BOOKS" --prefix manifest/ --max-items 1 --query 'Contents[0].Key' --output text)
+aws s3api get-object-retention --bucket "$BOOKS" --key "$KEY"
+```
+
+It must show `Mode: COMPLIANCE` and a `RetainUntilDate` about 37 days out.
+
 ## 3. Create the publisher's access key (Jay)
 
 1. IAM console, Users, `lit-publisher`, Security credentials, Create access key
@@ -116,13 +136,27 @@ The first must show `user/lit-publisher`. The second must fail with
 
 ## 4. Put the admin credentials behind MFA (Jay)
 
-Pick the variant that matches your MFA device. Do all of it before deleting
-anything.
+Goal: the long-lived `funandgames` key can do nothing except assume an admin
+role, and assuming it requires MFA. Do the steps in order and stop at any
+failed verification. Do not remove permissions or delete keys before the role
+is proven to work.
 
 ### Variant A: authenticator app (virtual MFA)
 
-1. Create the role `lit-admin` with `AdministratorAccess`. Its trust policy
-   allows your IAM user only when MFA was used:
+`funandgames` keeps one access key, because `assume-role` needs long-term
+credentials to start from. That key is reduced to "may assume `lit-admin`".
+
+a. **Enroll the MFA device.** Console, IAM, Users, `funandgames`, Security
+   credentials, Assign MFA device, Authenticator app. Then get its ARN:
+
+   ```bash
+   aws iam list-mfa-devices --user-name funandgames
+   ```
+
+   Use the `SerialNumber` value as `<mfa-device-arn>` below.
+b. **Create the role `lit-admin`.** Attach `AdministratorAccess`. Trust policy
+   (replace `<account-id>`), and set the maximum session duration to taste
+   (1 hour is the default; up to 12):
 
    ```json
    {
@@ -136,10 +170,19 @@ anything.
    }
    ```
 
-2. Remove direct admin permissions from `funandgames`, leaving it only
-   `sts:AssumeRole` on `lit-admin` and the right to manage its own MFA device.
-3. When you need admin (step 1, `cdk deploy`, `deploy-web.sh`), get temporary
-   credentials:
+c. **Add the profile.** In `~/.aws/config`, with `source_profile` naming the
+   profile that holds the `funandgames` key (`default` if that is where it is).
+   The CLI then asks for the MFA code itself and caches the session:
+
+   ```ini
+   [profile lit-admin]
+   role_arn = arn:aws:iam::<account-id>:role/lit-admin
+   source_profile = default
+   mfa_serial = <mfa-device-arn>
+   region = us-east-1
+   ```
+
+   Manual alternative, if you prefer explicit session credentials:
 
    ```bash
    aws sts assume-role --role-arn arn:aws:iam::<account-id>:role/lit-admin \
@@ -149,28 +192,86 @@ anything.
    Export the returned `AccessKeyId`, `SecretAccessKey` and `SessionToken` as
    `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` in that
    shell only.
+d. **Verify the role. Stop here if either command fails.**
 
-### Variant B: hardware security key
+   ```bash
+   AWS_PROFILE=lit-admin aws sts get-caller-identity
+   AWS_PROFILE=lit-admin aws iam list-users
+   ```
 
-A hardware key does not work with the CLI's `--token-code`. Do admin work from
-the console, or use IAM Identity Center (`aws sso login`) with the key
-registered there. Run `cdk deploy` and `deploy-web.sh` from an Identity Center
-profile.
+   The first must show `assumed-role/lit-admin`; the second must list users.
+e. **Only after d passes, restrict `funandgames` and rotate its key.**
+   Remove `AdministratorAccess` from `funandgames` and give it this inline
+   policy, which allows nothing but assuming the role:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Action": "sts:AssumeRole",
+       "Resource": "arn:aws:iam::<account-id>:role/lit-admin"
+     }]
+   }
+   ```
+
+   (If you manage the MFA device from the CLI later, add the IAM self-service
+   MFA actions then; the console works without them for an admin session.)
+   Then rotate: create a second access key for `funandgames`, put it in
+   `~/.aws/credentials` under the `source_profile` (or behind `pass` and a
+   `credential_process`), re-run step d with the new key, and only then:
+
+   ```bash
+   aws iam delete-access-key --user-name funandgames --access-key-id <old key id>
+   ```
+f. **Verify the end state.**
+
+   ```bash
+   AWS_PROFILE=default aws iam list-users    # AccessDenied (the plain funandgames profile)
+   AWS_PROFILE=lit-admin aws iam list-users  # works, after an MFA prompt
+   ```
+
+   From now on `cdk deploy`, `npm run deploy` and `scripts/deploy-web.sh` run
+   with `AWS_PROFILE=lit-admin`.
+
+### Variant B: hardware security key (IAM Identity Center)
+
+IAM users cannot use a hardware key from the CLI, so admin moves to IAM
+Identity Center.
+
+a. Console, IAM Identity Center, Enable (organization instance is fine for a
+   single account).
+b. Users, Add user: yourself. Register the hardware key under that user's MFA
+   devices (Settings, Authentication, Configure MFA: require it at sign-in).
+c. Permission sets, Create: `AdministratorAccess` (predefined). AWS accounts,
+   assign your user with that permission set to this account.
+d. Configure the CLI profile and sign in:
+
+   ```bash
+   aws configure sso      # session name, SSO start URL, region; name the profile lit-admin
+   aws sso login --profile lit-admin
+   AWS_PROFILE=lit-admin aws sts get-caller-identity
+   AWS_PROFILE=lit-admin aws iam list-users
+   ```
+
+   The identity must show an `AWSReservedSSO_AdministratorAccess` assumed role
+   and the user list must load.
+e. **Gate:** only after d passes, delete the `funandgames` access key, and then
+   the `funandgames` user itself:
+
+   ```bash
+   aws iam list-access-keys --user-name funandgames
+   aws iam delete-access-key --user-name funandgames --access-key-id <key id>
+   ```
+
+   (Remove its console access, MFA device and attached policies before
+   `aws iam delete-user`.) From then on use `AWS_PROFILE=lit-admin` for deploys,
+   after `aws sso login --profile lit-admin`.
 
 ### Then
 
-Only after an admin action has succeeded through the MFA path:
-
-```bash
-aws iam list-access-keys --user-name funandgames
-aws iam delete-access-key --user-name funandgames --access-key-id <old key id>
-```
-
-Verify: `aws iam list-access-keys --user-name funandgames` lists no keys, and
-the MFA path still deploys.
-
-Once the admin key is gone you may make `lit-publisher` the default profile
-(`export AWS_PROFILE=lit-publisher` in your shell rc) so the plain
+Once the plain admin key is gone you may make `lit-publisher` the default
+profile (`export AWS_PROFILE=lit-publisher` in your shell rc) so plain
 `scripts/publish-new.sh` works. Until then, prefix it as in step 7.
 
 ## 5. Root checks (Jay; Claude can read the report if asked)
@@ -195,6 +296,9 @@ README's residual risks).
 
 Prerequisites: steps 1 to 4 done, `config.yaml` has `books_bucket` and
 `site_bucket` set, and `library_root` points at the existing local library.
+Every object uploaded by `migrate --apply` is locked for 30 days and cannot
+be deleted early, so read the dry run carefully first.
+
 Run as `lit-publisher`:
 
 ```bash
@@ -240,7 +344,13 @@ PY=.venv/bin/python
    tiny throwaway object. Its versions stay under Object Lock for 30 days, so
    the bytes are tiny but cannot be deleted early.
 
+   The shell may be new since step 2, so set the bucket again:
+
    ```bash
+   cd ~/projects/ebook-share
+   out() { python3 -c "import json,sys;print(next(iter(json.load(open('infra/outputs.json')).values()))[sys.argv[1]])" "$1"; }
+   BOOKS=$(out BooksBucketName)
+   cd indexer; PY=.venv/bin/python; export AWS_PROFILE=lit-publisher
    KEY=books/_restore-drill/drill.txt
    printf 'original' > /tmp/drill-orig.txt
    SHA=$(sha256sum /tmp/drill-orig.txt | cut -d' ' -f1)
