@@ -1,12 +1,16 @@
-import pytest
+import json
 
-from ebook_indexer.manifest import Manifest, ManifestEntry, MANIFEST_KEY
+import pytest
+from botocore.exceptions import ClientError
+
+from ebook_indexer.manifest import Manifest, ManifestConflict, ManifestEntry, MANIFEST_KEY
 from ebook_indexer.remove import remove_items
 
 
 class FakeS3:
-    def __init__(self, bucket: str = "bkt"):
+    def __init__(self, bucket: str = "bkt", fail_delete_on: str | None = None):
         self.bucket = bucket
+        self.fail_delete_on = fail_delete_on  # S3 key whose delete raises
         self.deleted: list[dict] = []
         self.objects: dict[tuple[str, str], tuple[bytes, str]] = {
             (bucket, MANIFEST_KEY): (b"{}", '"etag-0"'),
@@ -15,15 +19,28 @@ class FakeS3:
 
     def delete_object(self, Bucket, Key, **kw):
         assert "VersionId" not in kw, "remove must never pass VersionId"
+        if Key == self.fail_delete_on:
+            raise ClientError({"Error": {"Code": "InternalError"},
+                               "ResponseMetadata": {"HTTPStatusCode": 500}},
+                              "DeleteObject")
         self.deleted.append({"Bucket": Bucket, "Key": Key, **kw})
         self.objects.pop((Bucket, Key), None)
         return {}
 
     def put_object(self, Bucket, Key, Body, IfMatch=None, IfNoneMatch=None, **kw):
+        current = self.objects.get((Bucket, Key))
+        if IfMatch is not None and (current is None or current[1] != IfMatch):
+            raise ClientError({"Error": {"Code": "PreconditionFailed"},
+                               "ResponseMetadata": {"HTTPStatusCode": 412}},
+                              "PutObject")
         self._n += 1
         etag = f'"etag-{self._n}"'
         self.objects[(Bucket, Key)] = (Body, etag)
         return {"ETag": etag}
+
+    def stored_manifest_rel_paths(self) -> list[str]:
+        body, _ = self.objects[(self.bucket, MANIFEST_KEY)]
+        return [e["rel_path"] for e in json.loads(body)["entries"]]
 
 
 def entry(rel_path: str, book_id: str, fmt: str, sha: str,
@@ -107,3 +124,38 @@ def test_key_outside_books_or_models_refused_before_any_delete():
 
     assert s3.deleted == []
     assert set(m.entries) == {"Bundle/EPUB/Book.epub", "Bundle/PDF/Book.pdf"}
+
+
+def test_delete_failure_mid_loop_keeps_manifest_in_step_with_s3():
+    # Formats are deleted in rel_path order: EPUB first, then PDF (which fails).
+    s3 = FakeS3(fail_delete_on="books/Bundle/PDF/Book.pdf")
+    epub = entry("Bundle/EPUB/Book.epub", "id-book", "epub", "a" * 64)
+    pdf = entry("Bundle/PDF/Book.pdf", "id-book", "pdf", "b" * 64)
+    other = entry("Bundle/EPUB/Other.epub", "id-other", "epub", "c" * 64)
+    m = manifest_with(epub, pdf, other)
+
+    with pytest.raises(ClientError):
+        remove_items(s3, "bkt", m, "id-book")
+
+    # The EPUB was delete-marked, so its entry is dropped and the manifest saved.
+    assert [d["Key"] for d in s3.deleted] == ["books/Bundle/EPUB/Book.epub"]
+    assert set(m.entries) == {"Bundle/PDF/Book.pdf", "Bundle/EPUB/Other.epub"}
+    assert sorted(s3.stored_manifest_rel_paths()) == [
+        "Bundle/EPUB/Other.epub", "Bundle/PDF/Book.pdf"]
+
+
+def test_manifest_conflict_after_deletes_propagates_with_removed():
+    s3 = FakeS3()
+    epub = entry("Bundle/EPUB/Book.epub", "id-book", "epub", "a" * 64)
+    pdf = entry("Bundle/PDF/Book.pdf", "id-book", "pdf", "b" * 64)
+    m = manifest_with(epub, pdf)
+    m.etag = '"stale"'  # someone else wrote the manifest since it was read
+
+    with pytest.raises(ManifestConflict) as info:
+        remove_items(s3, "bkt", m, "id-book")
+
+    assert info.value.removed == ["Bundle/EPUB/Book.epub", "Bundle/PDF/Book.pdf"]
+    assert sorted(d["Key"] for d in s3.deleted) == [
+        "books/Bundle/EPUB/Book.epub", "books/Bundle/PDF/Book.pdf"]
+    # the stored manifest was not overwritten
+    assert s3.objects[("bkt", MANIFEST_KEY)] == (b"{}", '"etag-0"')
