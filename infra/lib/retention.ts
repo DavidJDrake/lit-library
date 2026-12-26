@@ -38,7 +38,7 @@ export class Retention extends Construct {
 
     const buckets = props.targets.map((t) => t.bucket);
     this.fn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["s3:ListBucketVersions"],
+      actions: ["s3:ListBucketVersions", "s3:GetBucketObjectLockConfiguration"],
       resources: buckets.map((b) => b.bucketArn),
     }));
     this.fn.addToRolePolicy(new iam.PolicyStatement({

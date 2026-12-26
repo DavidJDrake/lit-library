@@ -49,7 +49,8 @@ describe("Retention", () => {
     expect(all).toContain("s3:ListBucketVersions");
     expect(all).toContain("s3:GetObjectRetention");
     expect(all).toContain("s3:PutObjectRetention");
-    const allowed = new Set(["s3:ListBucketVersions", "s3:GetObjectRetention", "s3:PutObjectRetention",
+    expect(all).toContain("s3:GetBucketObjectLockConfiguration");
+    const allowed = new Set(["s3:ListBucketVersions", "s3:GetObjectRetention", "s3:PutObjectRetention", "s3:GetBucketObjectLockConfiguration",
       "logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]);
     for (const a of all) {
       expect(a).not.toMatch(/^s3:Delete/);

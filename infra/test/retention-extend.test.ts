@@ -45,11 +45,13 @@ function fakeS3(handlers: Record<string, (input: any) => unknown>) {
   return { s3: { send } as never, calls };
 }
 
+const lockOn = { GetObjectLockConfigurationCommand: () => ({ ObjectLockConfiguration: { ObjectLockEnabled: "Enabled" } }) };
 const named = (name: string, message = name) => Object.assign(new Error(message), { name });
 
 describe("extendBucket", () => {
   it("pages versions, skips markers and non-latest, puts COMPLIANCE retention", async () => {
     const { s3, calls } = fakeS3({
+      ...lockOn,
       ListObjectVersionsCommand: (i) => i.KeyMarker === undefined
         ? { Versions: [{ Key: "books/a", VersionId: "1", IsLatest: true }, { Key: "books/a", VersionId: "0", IsLatest: false }],
             DeleteMarkers: [{ Key: "books/gone", VersionId: "m", IsLatest: true }],
@@ -62,7 +64,7 @@ describe("extendBucket", () => {
       PutObjectRetentionCommand: () => ({}),
     });
     const r = await extendBucket(s3, { bucket: "B", prefixes: ["books/"] }, now);
-    expect(r).toEqual({ scanned: 2, extended: 1, skippedMarkers: 1, lockEnabled: true });
+    expect(r).toEqual({ scanned: 2, extended: 1, skippedMarkers: 1, failed: 0, notChecked: 0, lockEnabled: true });
     const puts = calls.filter((c) => c.name === "PutObjectRetentionCommand");
     expect(puts).toHaveLength(1);
     expect(puts[0].input).toMatchObject({ Bucket: "B", Key: "books/a", VersionId: "1",
@@ -73,27 +75,60 @@ describe("extendBucket", () => {
   });
 
   it("lists the whole bucket when prefixes is empty", async () => {
-    const { s3, calls } = fakeS3({ ListObjectVersionsCommand: () => ({ Versions: [] }) });
+    const { s3, calls } = fakeS3({ ...lockOn, ListObjectVersionsCommand: () => ({ Versions: [] }) });
     await extendBucket(s3, { bucket: "B", prefixes: [] }, now);
-    expect(calls).toHaveLength(1);
-    expect(calls[0].input.Prefix).toBeUndefined();
+    expect(calls).toHaveLength(2);
+    expect(calls[1].input.Prefix).toBeUndefined();
   });
 
-  it("skips the bucket when Object Lock is not enabled", async () => {
+  it.each([
+    ["not configured error", () => { throw named("ObjectLockConfigurationNotFoundError"); }],
+    ["not Enabled", () => ({ ObjectLockConfiguration: {} })],
+  ])("skips the bucket when Object Lock is off (%s)", async (_n, h) => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { s3, calls } = fakeS3({
-      ListObjectVersionsCommand: () => ({ Versions: [{ Key: "k", VersionId: "1", IsLatest: true }] }),
-      GetObjectRetentionCommand: () => { throw named("InvalidRequest", "Bucket is missing Object Lock Configuration"); },
-    });
+    const { s3, calls } = fakeS3({ GetObjectLockConfigurationCommand: h });
     const r = await extendBucket(s3, { bucket: "B", prefixes: [] }, now);
     expect(r.lockEnabled).toBe(false);
-    expect(calls.some((c) => c.name === "PutObjectRetentionCommand")).toBe(false);
+    expect(calls.map((c) => c.name)).toEqual(["GetObjectLockConfigurationCommand"]);
     expect(log.mock.calls.some((c) => String(c[0]).includes("object lock not enabled on B; skipping"))).toBe(true);
     log.mockRestore();
   });
 
+  it("limits concurrency to 16", async () => {
+    let inflight = 0, peak = 0;
+    const Versions = Array.from({ length: 50 }, (_, i) => ({ Key: `k${i}`, VersionId: "1", IsLatest: true }));
+    const { s3 } = fakeS3({
+      ...lockOn,
+      ListObjectVersionsCommand: () => ({ Versions }),
+      GetObjectRetentionCommand: async () => {
+        inflight++; peak = Math.max(peak, inflight);
+        await new Promise((r) => setTimeout(r, 2));
+        inflight--;
+        return { Retention: { RetainUntilDate: plus(40) } };
+      },
+    });
+    const r = await extendBucket(s3, { bucket: "B", prefixes: [] }, now);
+    expect(r.scanned).toBe(50);
+    expect(peak).toBeLessThanOrEqual(16);
+    expect(peak).toBeGreaterThan(1);
+  });
+
+  it("counts a per-object failure and continues", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const { s3 } = fakeS3({
+      ...lockOn,
+      ListObjectVersionsCommand: () => ({ Versions: [
+        { Key: "bad", VersionId: "1", IsLatest: true }, { Key: "ok", VersionId: "1", IsLatest: true }] }),
+      GetObjectRetentionCommand: (i) => { if (i.Key === "bad") throw named("InternalError"); throw named("NoSuchObjectLockConfiguration"); },
+      PutObjectRetentionCommand: () => ({}),
+    });
+    const r = await extendBucket(s3, { bucket: "B", prefixes: [] }, now);
+    expect(r).toMatchObject({ failed: 1, extended: 1 });
+    log.mockRestore();
+  });
+
   it("rethrows unrelated errors", async () => {
-    const { s3 } = fakeS3({ ListObjectVersionsCommand: () => { throw named("AccessDenied"); } });
+    const { s3 } = fakeS3({ ...lockOn, ListObjectVersionsCommand: () => { throw named("AccessDenied"); } });
     await expect(extendBucket(s3, { bucket: "B", prefixes: [] }, now)).rejects.toThrow("AccessDenied");
   });
 });
