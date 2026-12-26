@@ -1,0 +1,131 @@
+import hashlib
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from ebook_indexer.cli import main
+from ebook_indexer.hashes import HashCache
+from ebook_indexer.manifest import ManifestConflict, MANIFEST_KEY, load_manifest, cover_key
+from ebook_indexer.migrate import diff_catalogs, expected_etag, migrate
+from s3fakes import FakeS3
+from test_cli import BUCKET, write_config
+
+MiB = 1024 * 1024
+
+
+def _lib(tmp_path, make_epub):
+    root = tmp_path / "lib"
+    make_epub(dest=root / "Hacking by No Starch Press" / "EPUB" / "one.epub")
+    make_epub(dest=root / "Fiction" / "EPUB" / "two.epub", title="Two", authors=("A. Writer",))
+    return root
+
+
+def _run(root, s3, tmp_path, apply):
+    return migrate(root, s3, BUCKET, HashCache(tmp_path / "hashes.json"), "2026-12-26", apply)
+
+
+def test_expected_etag_single_part(tmp_path):
+    f = tmp_path / "a.bin"
+    f.write_bytes(b"hello world")
+    assert expected_etag(f) == hashlib.md5(b"hello world").hexdigest()
+
+
+def test_expected_etag_multipart_matches_known_value(tmp_path):
+    f = tmp_path / "big.bin"
+    f.write_bytes(b"\0" * (20 * MiB))
+    parts = [b"\0" * (8 * MiB), b"\0" * (8 * MiB), b"\0" * (4 * MiB)]
+    want = hashlib.md5(b"".join(hashlib.md5(p).digest() for p in parts)).hexdigest() + "-3"
+    assert expected_etag(f) == want
+
+
+def test_dry_run_uploads_nothing(tmp_path, make_epub):
+    root, s3 = _lib(tmp_path, make_epub), FakeS3()
+    report = _run(root, s3, tmp_path, apply=False)
+    assert len(report.uploaded) == 2 and report.matched == 0
+    assert not s3.objects and not s3.puts and not s3.uploads
+
+
+def test_missing_and_mismatched_files_uploaded_when_apply(tmp_path, make_epub):
+    root, s3 = _lib(tmp_path, make_epub), FakeS3()
+    s3.page_size = 1  # exercise paging
+    good = root / "Hacking by No Starch Press" / "EPUB" / "one.epub"
+    s3.upload_file(str(good), BUCKET, "books/Hacking by No Starch Press/EPUB/one.epub")
+    s3.objects[(BUCKET, "books/Fiction/EPUB/two.epub")] = (b"junk", '"deadbeef"')
+    s3.uploads.clear()
+    report = _run(root, s3, tmp_path, apply=True)
+    assert report.matched == 1
+    assert report.uploaded == []
+    assert report.mismatched_reuploaded == ["Fiction/EPUB/two.epub"]
+    assert s3.uploads == ["books/Fiction/EPUB/two.epub"]
+    m = load_manifest(s3, BUCKET)
+    assert set(m.entries) == {"Hacking by No Starch Press/EPUB/one.epub", "Fiction/EPUB/two.epub"}
+    e = m.entries["Fiction/EPUB/two.epub"]
+    assert e.kind == "book" and e.s3_key == "books/Fiction/EPUB/two.epub" and e.added_at == "2026-12-26"
+    assert (BUCKET, cover_key(e.sha256)) in s3.objects
+    assert s3.meta[(BUCKET, "books/Fiction/EPUB/two.epub")]["sha256"] == e.sha256
+
+
+def test_missing_file_is_listed_as_uploaded(tmp_path, make_epub):
+    root, s3 = _lib(tmp_path, make_epub), FakeS3()
+    report = _run(root, s3, tmp_path, apply=True)
+    assert sorted(report.uploaded) == ["Fiction/EPUB/two.epub", "Hacking by No Starch Press/EPUB/one.epub"]
+
+
+def test_extra_s3_keys_reported_not_deleted(tmp_path, make_epub):
+    root, s3 = _lib(tmp_path, make_epub), FakeS3()
+    s3.objects[(BUCKET, "books/Old/stray.epub")] = (b"x", '"1"')
+    report = _run(root, s3, tmp_path, apply=True)
+    assert report.extra_in_s3 == ["books/Old/stray.epub"]
+    assert (BUCKET, "books/Old/stray.epub") in s3.objects and not s3.deleted
+
+
+def test_refuses_existing_manifest(tmp_path, make_epub):
+    root, s3 = _lib(tmp_path, make_epub), FakeS3()
+    s3.put_object(Bucket=BUCKET, Key=MANIFEST_KEY, Body=b'{"version":1,"entries":[]}')
+    with pytest.raises(ManifestConflict):
+        _run(root, s3, tmp_path, apply=True)
+    assert json.loads(s3.objects[(BUCKET, MANIFEST_KEY)][0]) == {"version": 1, "entries": []}
+
+
+def test_diff_catalogs_empty_for_identical_builds_and_reports_title_change():
+    a = {"generatedAt": "1", "books": [{"id": "x", "title": "T", "coverUrl": "/covers/x.webp"}]}
+    b = {"generatedAt": "2", "books": [{"id": "x", "title": "T", "coverUrl": "/other/x.webp"}]}
+    assert diff_catalogs(a, b) == []
+    b["books"][0]["title"] = "U"
+    out = diff_catalogs(a, b)
+    assert len(out) == 1 and "title" in out[0] and "x" in out[0]
+    b["books"][0]["coverUrl"] = None
+    assert any("coverUrl" in d for d in diff_catalogs(a, b))
+    assert any("only in" in d for d in diff_catalogs(a, {"books": []}))
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    s3 = FakeS3()
+    import boto3
+    monkeypatch.setattr(boto3, "client", lambda *a, **k: s3)
+    return s3
+
+
+def test_cli_migrate_then_verify_matches_and_detects_drift(tmp_path, make_epub, fake, capsys):
+    root = _lib(tmp_path, make_epub)
+    cfg = write_config(tmp_path, root)
+    assert main(["migrate", "--config", str(cfg)]) == 0
+    assert not fake.objects  # dry run
+    assert main(["migrate", "--config", str(cfg), "--apply"]) == 0
+    assert main(["verify-migration", "--config", str(cfg)]) == 0
+    assert not (tmp_path / "metadata" / "added.json").exists()  # verify wrote nothing
+    # change a title in the manifest: verify must fail and say so
+    m = load_manifest(fake, BUCKET)
+    next(iter(m.entries.values())).meta["title"] = "Changed"
+    from ebook_indexer.manifest import save_manifest
+    save_manifest(fake, BUCKET, m)
+    capsys.readouterr()
+    assert main(["verify-migration", "--config", str(cfg)]) == 1
+    assert "title" in capsys.readouterr().out
+
+
+def test_cli_migrate_requires_library_root(tmp_path, fake):
+    assert main(["migrate", "--config", str(write_config(tmp_path))]) == 2

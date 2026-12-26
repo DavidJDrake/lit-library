@@ -5,17 +5,13 @@ from pathlib import Path
 from .models import Book
 
 
-def write_outputs(books: list[Book], covers_by_id: dict[str, bytes],
-                  out_dir: Path) -> Path:
-    covers_dir = out_dir / "covers"
-    covers_dir.mkdir(parents=True, exist_ok=True)
+def build_catalog(books: list[Book], covers_by_id: dict[str, bytes]) -> dict:
+    """The catalog.json content as a dict; books with a cover get their cover_url set."""
     for book in books:
-        thumb = covers_by_id.get(book.id)
-        if thumb:
-            (covers_dir / f"{book.id}.webp").write_bytes(thumb)
+        if covers_by_id.get(book.id):
             book.cover_url = f"/covers/{book.id}.webp"
 
-    data = {
+    return {
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "books": [
             {
@@ -41,6 +37,17 @@ def write_outputs(books: list[Book], covers_by_id: dict[str, bytes],
             for b in books
         ],
     }
+
+
+def write_outputs(books: list[Book], covers_by_id: dict[str, bytes],
+                  out_dir: Path) -> Path:
+    covers_dir = out_dir / "covers"
+    covers_dir.mkdir(parents=True, exist_ok=True)
+    for book in books:
+        thumb = covers_by_id.get(book.id)
+        if thumb:
+            (covers_dir / f"{book.id}.webp").write_bytes(thumb)
+    data = build_catalog(books, covers_by_id)
     catalog_path = out_dir / "catalog.json"
     catalog_path.write_text(json.dumps(data, indent=1, ensure_ascii=False))
     return catalog_path

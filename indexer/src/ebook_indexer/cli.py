@@ -6,13 +6,15 @@ from pathlib import Path
 
 from botocore.exceptions import ClientError
 
-from .catalog import write_outputs
+from .catalog import build_catalog, write_outputs
 from .config import load_config
 from .enrich import Enricher
 from .grouping_report import render_report
+from .hashes import HashCache
 from .ingest import ingest_inbox
+from .migrate import diff_catalogs, migrate
 from .manifest import Manifest, ManifestConflict, ManifestMissing, cover_key, load_manifest
-from .pipeline import build_books, records_from_manifest
+from .pipeline import build_books, records_from_disk, records_from_manifest
 from .publish import invalidate_catalog, publish_site
 from .remove import remove_items
 
@@ -95,6 +97,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_report.add_argument("--config", required=True, type=Path)
 
+    p_migrate = sub.add_parser(
+        "migrate", help="one-off: upload the local library to S3 and build the first manifest")
+    p_migrate.add_argument("--config", required=True, type=Path)
+    p_migrate.add_argument("--apply", action="store_true",
+                           help="upload and write the manifest (default: report only)")
+
+    p_verify = sub.add_parser(
+        "verify-migration", help="check the catalogue built from the manifest equals the one from disk")
+    p_verify.add_argument("--config", required=True, type=Path)
+
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
 
@@ -103,10 +115,55 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     s3 = None
-    if args.command in ("index", "ingest", "remove", "grouping-report"):
+    if args.command in ("index", "ingest", "remove", "grouping-report", "migrate", "verify-migration"):
         import boto3
 
         s3 = boto3.client("s3", region_name=cfg.aws_region)
+
+    if args.command in ("migrate", "verify-migration") and cfg.library_root is None:
+        print("library_root must be set in config", file=sys.stderr)
+        return 2
+
+    if args.command == "migrate":
+        try:
+            report = migrate(cfg.library_root, s3, cfg.books_bucket,
+                             HashCache(cfg.metadata_dir / "hashes.json"),
+                             date.today().isoformat(), args.apply,
+                             added_path=cfg.metadata_dir / "added.json")
+        except ManifestConflict as exc:
+            print(f"refusing to migrate: {exc}", file=sys.stderr)
+            return 1
+        tense = "" if args.apply else "would be "
+        print(f"{'applied' if args.apply else 'dry run (use --apply to upload)'}")
+        print(f"matched: {report.matched}")
+        print(f"uploaded: {len(report.uploaded)} ({tense}uploaded, missing from S3)")
+        print(f"mismatched_reuploaded: {len(report.mismatched_reuploaded)}")
+        print(f"extra_in_s3: {len(report.extra_in_s3)}")
+        for key in report.mismatched_reuploaded:
+            print(f"  mismatched: {key}")
+        for key in report.extra_in_s3:
+            print(f"  extra in S3 (not deleted): {key}")
+        return 0
+
+    if args.command == "verify-migration":
+        manifest = _load_or_refuse(s3, cfg.books_bucket, "verify-migration")
+        if manifest is None:
+            return 2
+        enricher = Enricher(cfg.metadata_dir / "cache", offline=True)
+        kwargs = dict(overrides_path=cfg.metadata_dir / "overrides.yaml",
+                      added_path=cfg.metadata_dir / "added.json",
+                      enricher=enricher, write_added=False)
+        disk_books, disk_covers = build_books(
+            records_from_disk(cfg.library_root, HashCache(cfg.metadata_dir / "hashes.json")),
+            **kwargs)
+        man_books, man_covers = build_books(
+            records_from_manifest(manifest, _cover_loader(s3, cfg.books_bucket)), **kwargs)
+        diffs = diff_catalogs(build_catalog(disk_books, disk_covers),
+                              build_catalog(man_books, man_covers))
+        for d in diffs:
+            print(d)
+        print(f"{len(diffs)} difference(s)" if diffs else f"catalogues match ({len(disk_books)} books)")
+        return 1 if diffs else 0
 
     if args.command == "ingest":
         if cfg.inbox_root is None:
