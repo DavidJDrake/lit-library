@@ -139,6 +139,17 @@ def test_ingest_requires_inbox_root(tmp_path, seeded, capsys):
     assert "inbox_root" in capsys.readouterr().err
 
 
+def test_ingest_refuses_missing_inbox_root_path(tmp_path, s3, capsys):
+    from ebook_indexer.manifest import Manifest, save_manifest
+    save_manifest(s3, BUCKET, Manifest())
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({"inbox_root": str(tmp_path / "nope"), "output_dir": "out",
+                                   "metadata_dir": "metadata", "books_bucket": BUCKET}))
+    assert main(["ingest", "--config", str(cfg)]) == 2
+    err = capsys.readouterr().err
+    assert "inbox_root" in err and "nope" in err
+
+
 def test_remove_deletes_and_reports(tmp_path, seeded, s3, capsys):
     rel = "Hacking by No Starch Press/EPUB/attacking_network_protocols.epub"
     assert main(["remove", rel, "--config", str(seeded)]) == 0

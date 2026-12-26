@@ -75,6 +75,10 @@ def _manifest_exists(s3, bucket: str) -> bool:
     return True
 
 
+class EmptyScan(Exception):
+    """The library scan found no books: a wrong library_root must never write an empty manifest."""
+
+
 def migrate(root: Path, s3, bucket: str, hash_cache: HashCache, today: str, apply: bool,
             added_path: Path | None = None) -> ParityReport:
     if _manifest_exists(s3, bucket):
@@ -101,6 +105,9 @@ def migrate(root: Path, s3, bucket: str, hash_cache: HashCache, today: str, appl
             size=f.size, sha256=rec.sha256, s3_key=key,
             added_at=added.get(bid, today), updated_at=None, meta=meta_to_dict(meta))
         local[key] = f.path
+
+    if not manifest.entries:
+        raise EmptyScan(f"no books found under {root}; check library_root")
 
     report = ParityReport()
     remote = _list_books(s3, bucket)

@@ -8,7 +8,7 @@ import pytest
 from ebook_indexer.cli import main
 from ebook_indexer.hashes import HashCache
 from ebook_indexer.manifest import ManifestConflict, MANIFEST_KEY, load_manifest, cover_key
-from ebook_indexer.migrate import diff_catalogs, expected_etag, migrate
+from ebook_indexer.migrate import EmptyScan, diff_catalogs, expected_etag, migrate
 from s3fakes import FakeS3
 from test_cli import BUCKET, write_config
 
@@ -186,3 +186,31 @@ def test_progress_line_every_100_files(tmp_path, capsys):
     assert "parity: 100/100 files" in out.err
     assert "parity:" not in out.out
     assert len(report.uploaded) == 100
+
+
+def test_migrate_refuses_empty_scan(tmp_path):
+    root, s3 = tmp_path / "empty", FakeS3()
+    root.mkdir()
+    for apply in (False, True):
+        with pytest.raises(EmptyScan):
+            _run(root, s3, tmp_path, apply=apply)
+    assert not s3.objects
+
+
+def test_cli_migrate_empty_scan_exits_2(tmp_path, fake, capsys):
+    root = tmp_path / "empty"
+    root.mkdir()
+    cfg = write_config(tmp_path, root)
+    assert main(["migrate", "--config", str(cfg), "--apply"]) == 2
+    assert "no books" in capsys.readouterr().err
+    assert not fake.objects
+
+
+def test_dry_run_with_existing_manifest_still_checks_full_parity(tmp_path, make_epub):
+    root, s3 = _lib(tmp_path, make_epub), FakeS3()
+    _run(root, s3, tmp_path, apply=True)
+    report = _run(root, s3, tmp_path, apply=False)
+    assert (report.matched, report.uploaded, report.mismatched_reuploaded) == (2, [], [])
+    del s3.objects[(BUCKET, "books/Fiction/EPUB/two.epub")]
+    report = _run(root, s3, tmp_path, apply=False)
+    assert (report.matched, report.uploaded) == (1, ["Fiction/EPUB/two.epub"])

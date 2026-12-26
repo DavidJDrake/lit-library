@@ -166,6 +166,46 @@ def test_same_content_is_duplicate_not_uploaded(tmp_path):
     assert list(m.entries) == ["B/a.epub"]
 
 
+def test_duplicate_with_missing_s3_object_is_reuploaded_as_update(tmp_path):
+    s3, m = fresh()
+    put(tmp_path, "B/a.epub", b"same")
+    ingest_inbox(tmp_path, s3, BUCKET, m, "2026-01-01")
+    del s3.objects[(BUCKET, "books/B/a.epub")]  # delete-marked / hand deleted
+    p = put(tmp_path, "B/copy.epub", b"same")
+    n = len(s3.uploads)
+    report = ingest_inbox(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.updated == ["B/a.epub"] and report.duplicates == []
+    assert [u["Key"] for u in s3.uploads[n:]] == ["books/B/a.epub"]
+    assert s3.uploads[n]["ExtraArgs"] == upload_extra_args(sha(b"same"))
+    assert s3.objects[(BUCKET, "books/B/a.epub")][0] == b"same"
+    assert list(m.entries) == ["B/a.epub"]
+    assert m.entries["B/a.epub"].added_at == "2026-01-01"
+    assert m.entries["B/a.epub"].updated_at == TODAY
+    assert not p.exists()
+
+
+def test_duplicate_with_wrong_size_or_sha_is_reuploaded(tmp_path):
+    s3, m = fresh()
+    put(tmp_path, "B/a.epub", b"same")
+    ingest_inbox(tmp_path, s3, BUCKET, m, TODAY)
+    s3.meta[(BUCKET, "books/B/a.epub")] = {"sha256": "0" * 64}
+    p = put(tmp_path, "B/copy.epub", b"same")
+    report = ingest_inbox(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.updated == ["B/a.epub"] and not p.exists()
+    assert s3.meta[(BUCKET, "books/B/a.epub")]["sha256"] == sha(b"same")
+
+
+def test_duplicate_reupload_failure_keeps_local_file(tmp_path):
+    s3, m = fresh()
+    put(tmp_path, "B/a.epub", b"same")
+    ingest_inbox(tmp_path, s3, BUCKET, m, TODAY)
+    del s3.objects[(BUCKET, "books/B/a.epub")]
+    s3.fail_upload_keys.add("books/B/a.epub")
+    p = put(tmp_path, "B/copy.epub", b"same")
+    report = ingest_inbox(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed and p.exists()
+
+
 def test_same_path_new_content_is_update_keeping_added_at(tmp_path):
     s3, m = fresh()
     put(tmp_path, "B/a.epub", b"v1")

@@ -12,7 +12,7 @@ from .enrich import Enricher
 from .grouping_report import render_report
 from .hashes import HashCache
 from .ingest import ingest_inbox
-from .migrate import diff_catalogs, migrate
+from .migrate import EmptyScan, diff_catalogs, migrate
 from .manifest import Manifest, ManifestConflict, ManifestMissing, cover_key, load_manifest
 from .pipeline import build_books, records_from_disk, records_from_manifest
 from .publish import invalidate_catalog, publish_site
@@ -174,6 +174,9 @@ def main(argv: list[str] | None = None) -> int:
                              HashCache(cfg.metadata_dir / "hashes.json"),
                              date.today().isoformat(), args.apply,
                              added_path=cfg.metadata_dir / "added.json")
+        except EmptyScan as exc:
+            print(f"refusing to migrate: {exc}", file=sys.stderr)
+            return 2
         except ManifestConflict as exc:
             print(f"refusing to migrate: {exc}", file=sys.stderr)
             return 1
@@ -212,6 +215,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "ingest":
         if cfg.inbox_root is None:
             print("inbox_root must be set in config", file=sys.stderr)
+            return 2
+        if not cfg.inbox_root.is_dir():
+            print(f"inbox_root {cfg.inbox_root} does not exist or is not a directory; "
+                  "create it or fix inbox_root in the config", file=sys.stderr)
             return 2
         manifest = _load_or_refuse(s3, cfg.books_bucket, "ingest", allow_empty=True)
         if manifest is None:

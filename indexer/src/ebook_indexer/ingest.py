@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from botocore.exceptions import ClientError
+
 from .covers import thumbnail_webp
 from .group import book_id, normalize_name
 from .manifest import (
@@ -66,6 +68,24 @@ def _verify(s3, bucket: str, key: str, size: int, sha256: str) -> None:
         raise ValueError(f"sha256 metadata mismatch: {got!r} != {sha256!r}")
 
 
+def _s3_copy_is_current(s3, bucket: str, entry: ManifestEntry) -> bool:
+    """True when the entry's S3 object exists with the right size (and sha256 metadata if set).
+
+    Only a 404 (or a size/sha mismatch) means "not current"; any other error propagates.
+    """
+    try:
+        head = s3.head_object(Bucket=bucket, Key=entry.s3_key)
+    except ClientError as exc:
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if status == 404 or exc.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+            return False
+        raise
+    if head["ContentLength"] != entry.size:
+        return False
+    got = (head.get("Metadata") or {}).get("sha256")
+    return got is None or got == entry.sha256
+
+
 def _remove_empty_dirs(root: Path) -> None:
     for dirpath, _dirs, _files in os.walk(root, topdown=False):
         if Path(dirpath) == root:
@@ -95,14 +115,18 @@ def ingest_inbox(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) -
         try:
             sha = _sha256_file(f.path)
             dup = by_sha.get(sha)
-            if dup is not None:
+            if dup is not None and _s3_copy_is_current(s3, bucket, dup):
                 report.duplicates.append((f.rel_path, dup.rel_path))
                 _safe_unlink(inbox, f.rel_path)
                 continue
+            # A known sha whose S3 copy is gone or wrong: heal it by re-uploading to the
+            # entry's own key and treating this file as an update of that entry.
+            target_rel = dup.rel_path if dup is not None else f.rel_path
+            key = dup.s3_key if dup is not None else f"books/{f.rel_path}"
+            bundle = dup.bundle if dup is not None else f.bundle
 
             meta = extract_file(f)
             meta.cover = thumbnail_webp(meta.cover) if meta.cover else None
-            key = f"books/{f.rel_path}"
             s3.upload_file(Filename=str(f.path), Bucket=bucket, Key=key,
                            ExtraArgs=upload_extra_args(sha))
             _verify(s3, bucket, key, f.size, sha)
@@ -110,25 +134,25 @@ def ingest_inbox(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) -
                 s3.put_object(Bucket=bucket, Key=cover_key(sha), Body=meta.cover,
                               ContentType="image/webp")
 
-            previous = manifest.entries.get(f.rel_path)
+            previous = manifest.entries.get(target_rel)
             replacing = None if previous else _likely_replacement(manifest, f, meta)
             entry = ManifestEntry(
-                id=book_id(f.bundle, normalize_name(PurePosixPath(f.rel_path).name)),
-                kind="book", bundle=f.bundle, rel_path=f.rel_path, format=f.format,
+                id=book_id(bundle, normalize_name(PurePosixPath(target_rel).name)),
+                kind="book", bundle=bundle, rel_path=target_rel, format=f.format,
                 size=f.size, sha256=sha, s3_key=key,
                 added_at=previous.added_at if previous else today,
                 updated_at=today if previous else None,
                 meta=meta_to_dict(meta),
             )
-            manifest.entries[f.rel_path] = entry
+            manifest.entries[target_rel] = entry
             try:
                 save_manifest(s3, bucket, manifest)
             except Exception:
                 # Not recorded: put the in-memory manifest back so later files see the truth.
                 if previous:
-                    manifest.entries[f.rel_path] = previous
+                    manifest.entries[target_rel] = previous
                 else:
-                    del manifest.entries[f.rel_path]
+                    del manifest.entries[target_rel]
                 raise
         except ManifestConflict:
             raise
@@ -138,7 +162,7 @@ def ingest_inbox(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) -
 
         if previous:
             by_sha.pop(previous.sha256, None)
-            report.updated.append(f.rel_path)
+            report.updated.append(target_rel)
         else:
             report.added.append(f.rel_path)
         by_sha[sha] = entry
