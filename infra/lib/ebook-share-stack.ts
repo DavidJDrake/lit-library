@@ -4,6 +4,7 @@ import { Alerts } from "./alerts";
 import { Api } from "./api";
 import { Auth } from "./auth";
 import { Backup } from "./backup";
+import { Retention } from "./retention";
 import type { InfraConfig } from "./config";
 import { Kindle } from "./kindle";
 import { Library } from "./library";
@@ -62,6 +63,13 @@ export class EbookShareStack extends Stack {
       backupBucket: storage.backupBucket,
     });
     alerts.watch(backup.fn);
+    const retention = new Retention(this, "Retention", {
+      targets: [
+        { bucket: storage.booksBucket, prefixes: ["books/", "models/", "manifest/"] },
+        { bucket: storage.backupBucket, prefixes: [] },
+      ],
+    });
+    alerts.watch(retention.fn);
     // apiEndpoint is "https://<id>.execute-api.<region>.amazonaws.com"; CloudFront needs the host only.
     const apiDomainName = Fn.select(2, Fn.split("/", api.httpApi.apiEndpoint));
     const site = new Site(this, "Site", {
