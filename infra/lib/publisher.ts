@@ -31,7 +31,8 @@ export class Publisher extends Construct {
 
     // Books bucket: manifest, covers, book objects; restore reads versions.
     allow(["s3:ListBucket", "s3:ListBucketVersions"], [books.bucketArn]);
-    allow(["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject"],
+    // AbortMultipartUpload lets s3transfer clean up a failed or interrupted large upload.
+    allow(["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:AbortMultipartUpload"],
       BOOK_PREFIXES.map((p) => books.arnForObjects(p)));
     allow(["s3:DeleteObject"], BOOK_PREFIXES.map((p) => books.arnForObjects(p)));
 

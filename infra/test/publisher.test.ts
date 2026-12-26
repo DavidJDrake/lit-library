@@ -49,11 +49,46 @@ describe("Publisher", () => {
   it("has no iam:*, s3:* or * action in any Allow statement", () => {
     for (const s of synth().statements.filter((x) => x.Effect === "Allow")) {
       for (const a of acts(s)) {
-        expect(a).not.toBe("*");
-        expect(a).not.toMatch(/^(iam|s3):\*$/);
+        expect(a).not.toContain("*");
         expect(a.startsWith("iam:")).toBe(false);
       }
     }
+  });
+
+  it("pins the full Allow set, grouped by resource", () => {
+    const group = (s: Statement) => {
+      const r = JSON.stringify(s.Resource);
+      if (r.includes("distribution/")) return "cloudfront";
+      if (r.includes(":function:")) return "lambda";
+      if (r.includes(":table/")) return "dynamodb";
+      if (r.includes("SiteB") || r.includes("BackupB")) return r.includes("/*") ? "site+backup-objects" : "site+backup-bucket";
+      return r.includes("/*") ? "books-objects" : "books-bucket";
+    };
+    const merged: Record<string, string[]> = {};
+    for (const s of synth().statements.filter((x) => x.Effect === "Allow")) {
+      const k = group(s);
+      merged[k] = [...(merged[k] ?? []), ...acts(s)].sort();
+    }
+    expect(merged).toEqual({
+      "books-bucket": ["s3:ListBucket", "s3:ListBucketVersions"],
+      "books-objects": [
+        "s3:AbortMultipartUpload", "s3:DeleteObject", "s3:GetObject", "s3:GetObjectVersion", "s3:PutObject",
+      ],
+      "site+backup-bucket": ["s3:ListBucket"],
+      "site+backup-objects": ["s3:GetObject", "s3:PutObject"],
+      cloudfront: ["cloudfront:CreateInvalidation"],
+      lambda: ["lambda:InvokeFunction"],
+      dynamodb: ["dynamodb:Scan"],
+    });
+  });
+
+  it("allows AbortMultipartUpload on the books, models and manifest prefixes only", () => {
+    const ab = synth().statements.filter((s) => s.Effect === "Allow" && acts(s).includes("s3:AbortMultipartUpload"));
+    expect(ab).toHaveLength(1);
+    const res = JSON.stringify(ab[0].Resource);
+    for (const p of ["books/*", "models/*", "manifest/*"]) expect(res).toContain(p);
+    expect(res).not.toContain("SiteB");
+    expect(res).not.toContain("BackupB");
   });
 
   it("allows DeleteObject only on the books, models and manifest prefixes", () => {

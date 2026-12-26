@@ -5,8 +5,8 @@
 set -euo pipefail
 
 entry="$(pass show aws/lit-publisher)"
-key_id="$(printf '%s\n' "$entry" | sed -n '1p')"
-secret="$(printf '%s\n' "$entry" | sed -n '2p')"
+key_id="$(printf '%s\n' "$entry" | sed -n '1p' | tr -d '\r')"
+secret="$(printf '%s\n' "$entry" | sed -n '2p' | tr -d '\r')"
 unset entry
 
 if [ -z "$key_id" ] || [ -z "$secret" ]; then

@@ -58,6 +58,22 @@ describe("Storage", () => {
     });
   });
 
+  it("books bucket aborts incomplete multipart uploads after 7 days", () => {
+    synth().hasResource("AWS::S3::Bucket", {
+      DeletionPolicy: "Retain",
+      Properties: Match.objectLike({
+        LifecycleConfiguration: {
+          Rules: Match.arrayWith([
+            Match.objectLike({
+              Transitions: [{ StorageClass: "INTELLIGENT_TIERING", TransitionInDays: 0 }],
+              AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 },
+            }),
+          ]),
+        },
+      }),
+    });
+  });
+
   it("books bucket keeps deleted or overwritten books recoverable for 30 days", () => {
     const t = synth();
     t.hasResource("AWS::S3::Bucket", {
