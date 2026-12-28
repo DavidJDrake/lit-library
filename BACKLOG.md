@@ -285,6 +285,62 @@ Programming readers who aren't on a Pi.
 
 **Effort:** M — larger back-catalogue than the others, worth checking issue count precisely first.
 
+### 38. Build the site from S3, not the local library
+
+**Goal:** publishing works with no book files on local disk. The books bucket is the
+library's source of truth, and a new bundle only needs local space while it is being added.
+
+**Why:** measured 2026-09-27. The local library is 93 GB and lives on a WSL disk whose
+Windows host drive (C:) is 100% full, with 1.5 GB free. Today the local folder is the only
+source the indexer can read, and S3 is just a mirror of it:
+- `scan_library` walks `library_root` on disk.
+- Every build re-opens every book to pull embedded metadata and covers (`_extract` in
+  `pipeline.py`). None of that is cached.
+- `hashes.py` keys its SHA-256 cache on local size and mtime.
+- `sync_books` uploads from local paths.
+- `prune` treats "missing locally" as "delete from S3".
+
+So deleting local files to save space would drop those books from the next catalog, and a
+later `prune --delete` would remove their S3 objects. The S3 layout already matches the
+library exactly (`books/<rel_path>`), and `metadata/hashes.json` already holds a SHA-256
+hash for all 2,012 files, so most of what a remote build needs exists already.
+
+- [ ] Cache the extraction. Store each file's embedded metadata and cover under
+  `metadata/`, keyed by the SHA-256 hash already in `hashes.json`, so a build doesn't need
+  to open a file it has seen before. **Fill this cache while the local copy still exists.**
+  After that, a cold rebuild costs a full 95 GB download.
+- [ ] Scan from S3. Build the file list from a `list_objects_v2` over `books/` (key, size,
+  ETag), behind a `library_source: s3 | local` setting. Book ids derive from paths, and
+  the keys match those paths, so ids stay the same. Check this by diffing `catalog.json`
+  from a local build against one from an S3 build before switching over.
+- [ ] Hash and extract new files remotely. Stream only the files that aren't in the cache
+  yet from S3. Store the S3 ETag next to the SHA-256 so a file that has changed is noticed
+  without downloading it.
+- [ ] Change how new bundles are added. Download the bundle to a staging folder,
+  rename it (ids come from folder and file names, so do this before the first publish),
+  preview enrichment, upload it to `books/`, then delete the staging copy. `publish-new.sh`
+  will need a version of this flow.
+- [ ] Rethink `prune`. With S3 as the source, "missing locally" no longer means
+  "removed". Removing a book becomes an explicit action (a list of book ids or a key
+  prefix), and the guard against an empty scan still applies.
+- [ ] Keep a second copy of the books. Once the local folder goes, the versioned books
+  bucket is the only copy, and noncurrent versions expire after 30 days. Decide between
+  cross-region replication to Glacier Deep Archive (about $0.10/month for 95 GB), an
+  external drive, or relying on Humble Bundle/Gutenberg re-downloads. Note that the
+  renamed MagPi issues and any files renamed by hand wouldn't come back from a
+  re-download with the same names.
+- [ ] Rehearse, then cut over. Move the local library aside (don't delete it yet), run a
+  full build and publish from S3, and diff the result against the live catalog. Delete the
+  local copy only once they match.
+
+**Open decision:** where the build runs. The simplest option is still this machine, reading
+from S3 (no new infra). A bigger one is a build triggered by S3 uploads in
+CodeBuild/Fargate, which would also make "publish only from the main checkout" (epic 29)
+impossible to get wrong. Start with the simple option; the tasks above work either way.
+
+**Effort:** L. The extraction cache and the S3 scan are the core. The staging flow and the
+second copy are what make it safe to delete the local files.
+
 ## Product polish
 
 _(none queued)_
