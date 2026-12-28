@@ -4,10 +4,12 @@ import { Alerts } from "./alerts";
 import { Api } from "./api";
 import { Auth } from "./auth";
 import { Backup } from "./backup";
+import { Retention } from "./retention";
 import type { InfraConfig } from "./config";
 import { Kindle } from "./kindle";
 import { Library } from "./library";
 import { Notifications } from "./notifications";
+import { Publisher } from "./publisher";
 import { Signing } from "./signing";
 import { Site } from "./site";
 import { Storage } from "./storage";
@@ -62,11 +64,24 @@ export class EbookShareStack extends Stack {
       backupBucket: storage.backupBucket,
     });
     alerts.watch(backup.fn);
+    const retention = new Retention(this, "Retention", {
+      targets: [
+        { bucket: storage.booksBucket, prefixes: ["books/", "models/", "manifest/"] },
+        { bucket: storage.backupBucket, prefixes: [] },
+      ],
+    });
+    alerts.watch(retention.fn);
     // apiEndpoint is "https://<id>.execute-api.<region>.amazonaws.com"; CloudFront needs the host only.
     const apiDomainName = Fn.select(2, Fn.split("/", api.httpApi.apiEndpoint));
     const site = new Site(this, "Site", {
       config, siteBucket: storage.siteBucket, keyGroup: signing.keyGroup, apiDomainName,
       booksBucketDomainName: storage.booksBucket.bucketRegionalDomainName,
+    });
+    const publisher = new Publisher(this, "Publisher", {
+      booksBucket: storage.booksBucket, siteBucket: storage.siteBucket, backupBucket: storage.backupBucket,
+      distributionId: site.distribution.distributionId,
+      notifyFnArn: notifications.fn.functionArn,
+      tableArns: [api.table.tableArn, library.table.tableArn],
     });
 
     new CfnOutput(this, "SiteUrl", { value: site.url });
@@ -82,6 +97,7 @@ export class EbookShareStack extends Stack {
     new CfnOutput(this, "LibraryTable", { value: library.table.tableName });
     new CfnOutput(this, "SigningKeyPairId", { value: signing.publicKey.publicKeyId });
     new CfnOutput(this, "NotificationsFunctionName", { value: notifications.fn.functionName });
+    new CfnOutput(this, "PublisherUserName", { value: publisher.user.userName });
     new CfnOutput(this, "KindleSender", { value: config.kindleSender });
   }
 }

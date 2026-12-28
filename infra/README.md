@@ -176,10 +176,11 @@ with 401 (no email claim).
 
 ## Adding books
 
-Drop new bundle folders into the library, then run `scripts/publish-new.sh`
-from the repo root: it indexes any new bundles and publishes the updated
-catalog in one step, printing how many books were newly added and
-confirming the CloudFront invalidation for `catalog.json`.
+Drop new bundle folders into the inbox (`inbox_root` in `config.yaml`), then run
+`AWS_PROFILE=lit-publisher scripts/publish-new.sh` from the repo root: it ingests the inbox into
+S3, indexes from the manifest and publishes the updated catalog in one step, printing how many
+books were newly added and confirming the CloudFront invalidation for `catalog.json`. See
+`docs/operations/s3-master-runbook.md`.
 
 ## Enrichment preview
 
@@ -264,14 +265,14 @@ Corrections are made through `PUT /api/works/edits` and `POST /api/works/edits/r
 admin-only.
 
 **Orphan corrections.** A row whose edition has since left the library (the book was deleted, or
-`prune --delete` removed it) can't be reached by Reset — there's no card left to open it from — and
+`remove` deleted it) can't be reached by Reset — there's no card left to open it from — and
 `pull-edits.py` reports it as `orphan: <id>` on every run until it's gone. The sidebar shows an
 admin-only "Orphan corrections" panel listing these by their (now meaningless) edition id, each with
 a button that deletes just that row through `POST /api/works/edits/reset`, the same endpoint Reset
 uses; it accepts any row key regardless of whether the edition still exists.
 
 **Known limitation.** A work's `workId` is its earliest-added copy's id. Deleting that copy (for
-example with `prune --delete`) moves the `workId` to the next-earliest copy, and any state stored
+example with `remove`) moves the `workId` to the next-earliest copy, and any state stored
 against the old id — reading status, category, downloads — stops attaching. This is documented,
 not engineered around; deleting books is rare.
 

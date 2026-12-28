@@ -91,32 +91,35 @@ def test_render_report_groups_by_field_and_lists_new_books():
     assert "New Book" in report
 
 
-def test_cli_writes_report_offline_without_touching_out_or_added(tmp_path, make_epub):
-    """End-to-end through main(): builds a tiny library offline (cache-only, no
-    network) and checks it never writes added.json, covers/, or out/, and the
-    review file lands where --report says."""
+def test_cli_writes_report_offline_without_touching_out_or_added(tmp_path, make_epub, monkeypatch):
+    """End-to-end through main(): reads the manifest from a fake bucket, runs offline
+    (cache-only, no network) and checks it never writes added.json, covers/, or out/,
+    and the review file lands where --report says."""
+    import boto3
+    from s3fakes import FakeS3, seed_manifest
+
     root = tmp_path / "library"
     make_epub(dest=root / "Some Bundle" / "EPUB" / "a_book.epub", title="A Book",
               authors=("Author One",), with_cover=False)
+    fake = FakeS3()
+    seed_manifest(fake, "bkt", root)
+    monkeypatch.setattr(boto3, "client", lambda *a, **k: fake)
     metadata = tmp_path / "metadata"
     metadata.mkdir()
     added_path = metadata / "added.json"
     config = tmp_path / "config.yaml"
     config.write_text(
-        f"library_root: {root}\noutput_dir: out\nmetadata_dir: metadata\n"
-        "aws_region: us-east-1\nbooks_bucket: \"\"\nsite_bucket: \"\"\n"
+        "output_dir: out\nmetadata_dir: metadata\n"
+        "aws_region: us-east-1\nbooks_bucket: bkt\nsite_bucket: \"\"\n"
         "cloudfront_distribution_id: \"\"\n"
     )
     catalog = tmp_path / "published-catalog.json"
     catalog.write_text(json.dumps({"books": []}))
     report = tmp_path / "preview.md"
 
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--config", str(config), "--offline",
-         "--catalog", str(catalog), "--report", str(report)],
-        capture_output=True, text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    rc = preview_enrichment.main(["--config", str(config), "--offline",
+                                  "--catalog", str(catalog), "--report", str(report)])
+    assert rc == 0
     assert report.exists()
     assert "A Book" in report.read_text()
     assert not added_path.exists()

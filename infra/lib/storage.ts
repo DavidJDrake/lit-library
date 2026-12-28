@@ -23,9 +23,12 @@ export class Storage extends Construct {
           transitions: [
             { storageClass: s3.StorageClass.INTELLIGENT_TIERING, transitionAfter: Duration.days(0) },
           ],
-          // An accidental delete (a mis-pointed `prune --delete`, a bad sync) stays
+          // An accidental delete (a mistaken `remove`, a bad sync) stays
           // recoverable for 30 days, then stops costing anything.
           noncurrentVersionExpiration: Duration.days(30),
+          // An interrupted multi-GB upload leaves billed parts that are invisible in a
+          // listing; drop them after a week.
+          abortIncompleteMultipartUploadAfter: Duration.days(7),
         },
       ],
     });

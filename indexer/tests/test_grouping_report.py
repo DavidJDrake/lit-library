@@ -36,15 +36,17 @@ def test_report_lists_totals_grouped_cards_settled_categories_and_titles_kept_ap
     assert "no author in common" in text
 
 
-def write_config(tmp_path, root) -> Path:
+def write_config(tmp_path) -> Path:
     cfg = tmp_path / "config.yaml"
-    cfg.write_text(yaml.safe_dump({"library_root": str(root), "output_dir": "out", "metadata_dir": "metadata",
-                                   "aws_region": "us-east-1", "books_bucket": "", "site_bucket": "",
+    cfg.write_text(yaml.safe_dump({"output_dir": "out", "metadata_dir": "metadata",
+                                   "aws_region": "us-east-1", "books_bucket": "bkt", "site_bucket": "",
                                    "cloudfront_distribution_id": ""}))
     return cfg
 
 
 def test_cli_writes_the_report_and_nothing_else(tmp_path, make_epub, monkeypatch):
+    import boto3
+    from s3fakes import FakeS3, seed_manifest
     def boom(*_a, **_k):
         raise AssertionError("grouping-report touched the network")
     monkeypatch.setattr(enrich, "_default_fetch_json", boom)
@@ -54,7 +56,10 @@ def test_cli_writes_the_report_and_nothing_else(tmp_path, make_epub, monkeypatch
     src = make_epub(dest=root / "One" / "EPUB" / "b.epub", title="Book", with_cover=True)
     (root / "Two" / "EPUB").mkdir(parents=True)
     (root / "Two" / "EPUB" / "b.epub").write_bytes(src.read_bytes())
-    cfg = write_config(tmp_path, root)
+    fake = FakeS3()
+    seed_manifest(fake, "bkt", root)
+    monkeypatch.setattr(boto3, "client", lambda *a, **k: fake)
+    cfg = write_config(tmp_path)
 
     assert main(["grouping-report", "--config", str(cfg)]) == 0
 
@@ -66,7 +71,7 @@ def test_cli_writes_the_report_and_nothing_else(tmp_path, make_epub, monkeypatch
     assert not (tmp_path / "metadata" / "overrides.yaml").exists()
     cache = tmp_path / "metadata" / "cache"
     assert not cache.exists() or list(cache.iterdir()) == []
-    assert json.loads((tmp_path / "metadata" / "hashes.json").read_text())
+    assert not (tmp_path / "metadata" / "hashes.json").exists()
 
 
 def test_titles_that_normalise_to_empty_are_not_treated_as_a_same_title_collision():

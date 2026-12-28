@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Index any new bundles and publish them: one command after dropping new folders into the library.
+# Ingest the inbox into S3, then index from the manifest and publish: one command after dropping new
+# folders into the inbox. A failed ingest stops the script (set -e) before index.
 # Afterwards, tell the site which books are new so everyone gets a notification.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -7,6 +8,7 @@ cd "$ROOT/indexer"
 BEFORE=$(mktemp)
 trap 'rm -f "$BEFORE"' EXIT
 python3 -c "import json,os,sys;p='../metadata/added.json';json.dump(json.load(open(p)) if os.path.exists(p) else {}, open(sys.argv[1],'w'))" "$BEFORE"
+.venv/bin/python -m ebook_indexer ingest --config ../config.yaml
 .venv/bin/python -m ebook_indexer index --config ../config.yaml
 after=$(python3 -c "import json;print(len(json.load(open('../metadata/added.json'))))")
 before=$(python3 -c "import json,sys;print(len(json.load(open(sys.argv[1]))))" "$BEFORE")
