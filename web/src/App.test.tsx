@@ -123,4 +123,24 @@ describe("App", () => {
     // that the route rendered with an empty (vacuously passing) list.
     await waitFor(() => expect(screen.getByRole("textbox", { name: "Name for jay_abc@kindle.com" })).toHaveValue("Scribe"));
   });
+
+  it("renders the Models placeholder with a count at /models and marks the section", async () => {
+    const jwt = (p: object) => { const b = (o: object) => btoa(JSON.stringify(o)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); return `${b({ alg: "none" })}.${b(p)}.sig`; };
+    window.sessionStorage.setItem("lit.tokens", JSON.stringify({ idToken: jwt({ email: "u@example.com" }), accessToken: "a", expiresAt: Date.now() + 100_000 }));
+    window.history.replaceState({}, "", "/models");
+    const m = { id: "m1", title: "Dragons", authors: [], description: null, category: "", subjects: [], publisher: null, bundle: "c", year: null, formats: [], coverUrl: null, addedAt: "2026-01-01", kind: "model", model: { source: null, scale: null, supported: null, type: null, partCount: null, fileTypes: [] } };
+    const json = (body: unknown) => ({ ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }), json: async () => body });
+    const fetchFn = vi.fn(async (url: string) => {
+      const u = String(url);
+      if (u.endsWith("/session")) return { ok: true, status: 204, headers: new Headers() };
+      if (u.endsWith("/library")) return json({ categories: [], bookCategories: {}, suggestions: [], readingStatuses: {}, downloaded: [] });
+      if (u.includes("/kindle/devices")) return json({ devices: [], defaultDeviceId: null });
+      if (u.includes("/notifications")) return json({ items: [], unread: 0 });
+      return json({ generatedAt: "t", books: [m] });
+    }) as unknown as typeof fetch;
+    render(<AuthProvider config={cfg} fetchFn={fetchFn}><App fetchFn={fetchFn} /></AuthProvider>);
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Models" })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("1 model")).toBeInTheDocument());
+    expect(screen.getByRole("link", { name: "Models" })).toHaveAttribute("aria-current", "page");
+  });
 });

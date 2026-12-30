@@ -27,6 +27,15 @@ export interface Edition {
 export type ReadingStatus = "want to read" | "reading" | "finished";
 export const READING_STATUSES: readonly ReadingStatus[] = ["want to read", "reading", "finished"];
 
+export interface ModelInfo {
+  source: string | null;
+  scale: string | null;
+  supported: boolean | null;
+  type: "Miniatures" | "Terrain" | "Props" | "Other" | null;
+  partCount: number | null;
+  fileTypes: string[];
+}
+
 export interface Book {
   id: string;
   title: string;
@@ -40,6 +49,10 @@ export interface Book {
   formats: BookFormat[];
   coverUrl: string | null;
   addedAt: string;
+  // Absent on books. 3D-print model sets are catalogue entries with kind "model" and a
+  // `model` object; LibraryData.books never contains them.
+  kind?: "book" | "model";
+  model?: ModelInfo;
   // Overlay-only, like `category`: absent (undefined) until the overlay has loaded, then
   // merged in by groupWorks. readingStatus is null when the reader has no status set;
   // downloaded is independent of it — a book can be downloaded and also want-to-read,
@@ -58,6 +71,8 @@ export interface Book {
   bundles?: string[];
   editions?: Edition[];
 }
+
+export type ModelItem = Book & { kind: "model"; model: ModelInfo };
 
 export interface Catalog { generatedAt: string; books: Book[] }
 

@@ -5,6 +5,7 @@ import { LibraryDataProvider, useLibraryData } from "./catalog/LibraryDataProvid
 import { endSession } from "./catalog/session";
 import Header from "./components/Header";
 import Library from "./components/Library";
+import ModelsView from "./models/ModelsView";
 import NotificationBell from "./components/NotificationBell";
 import NotificationsPage from "./components/NotificationsPage";
 import SettingsPage from "./components/SettingsPage";
@@ -42,11 +43,13 @@ function Shell({ fetchFn }: { fetchFn: typeof fetch }) {
   const bell = <NotificationBell isAdmin={auth.isAdmin} titleOf={titleOf} sender={auth.kindleSender} deviceLabelOf={deviceLabelOf} onResolve={resolveFromBell} />;
   return (
     <>
-      <Header email={auth.email} onSignOut={() => void signOut()} bell={bell} />
+      <Header section={path === "/models" ? "models" : "books"} email={auth.email} onSignOut={() => void signOut()} bell={bell} />
       {path === "/settings"
         ? <SettingsPage apiUrl={auth.apiUrl} getIdToken={auth.getIdToken} fetchFn={fetchFn} />
         : path === "/notifications"
         ? <NotificationsPage isAdmin={auth.isAdmin} titleOf={titleOf} sender={auth.kindleSender} deviceLabelOf={deviceLabelOf} onResolve={resolveFromBell} />
+        : path === "/models"
+        ? <ModelsView apiUrl={auth.apiUrl} getIdToken={auth.getIdToken} fetchFn={fetchFn} isAdmin={auth.isAdmin} />
         : <Library key={search} apiUrl={auth.apiUrl} getIdToken={auth.getIdToken} fetchFn={fetchFn} isAdmin={auth.isAdmin} onChanged={() => void notifications.refresh()} kindle={kindle} />}
     </>
   );

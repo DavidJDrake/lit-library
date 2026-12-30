@@ -130,4 +130,22 @@ describe("LibraryDataProvider.setReadingStatus", () => {
     await waitFor(() => expect(screen.getByTestId("status1")).toHaveTextContent("-")); // reverted
     expect(screen.getByTestId("status2")).toHaveTextContent("finished"); // untouched by book 1's revert
   });
+
+  it("splits models out of books: books excludes them, models holds them, titleOf covers both", async () => {
+    const mk = (id: string, extra: object = {}) => ({ id, title: `T-${id}`, authors: [], description: null, category: "", subjects: [], publisher: null, bundle: "b", year: null, formats: [], coverUrl: null, addedAt: "2026-01-01", ...extra });
+    const mixed = { generatedAt: "t", books: [mk("b1"), mk("b2"), mk("m1", { kind: "model", model: { source: null, scale: null, supported: null, type: "Terrain", partCount: 3, fileTypes: [".stl"] } })] };
+    const fetchFn = vi.fn(async (url: string) => {
+      if (String(url).endsWith("/session")) return { ok: true, status: 204, headers: new Headers() };
+      if (String(url).endsWith("/library")) return { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }), json: async () => overlay };
+      return { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }), json: async () => mixed };
+    }) as unknown as typeof fetch;
+    function P() {
+      const d = useLibraryData();
+      return <div><span data-testid="n">{d.books?.length ?? "none"}/{d.models?.length ?? "none"}</span><span data-testid="t">{d.titleOf("m1")}|{d.titleOf("b1")}</span></div>;
+    }
+    render(<LibraryDataProvider apiUrl="/api" getIdToken={async () => "tok"} fetchFn={fetchFn}><P /></LibraryDataProvider>);
+    expect(screen.getByTestId("n")).toHaveTextContent("none/none");
+    await waitFor(() => expect(screen.getByTestId("n")).toHaveTextContent("2/1"));
+    expect(screen.getByTestId("t")).toHaveTextContent("T-m1|T-b1");
+  });
 });
