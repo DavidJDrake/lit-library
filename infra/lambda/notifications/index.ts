@@ -11,7 +11,7 @@ export interface NotificationStore {
 }
 export interface SuggestionLookup { getSuggestion(id: string): Promise<{ status: string; resolvedBy?: string } | undefined> }
 export interface Deps { store: NotificationStore; suggestions: SuggestionLookup; notify: NotifyFn; now: () => Date }
-export interface IndexerEvent { source: "indexer"; type: "books_added"; count: number; bookIds: string[] }
+export interface IndexerEvent { source: "indexer"; type: "books_added" | "models_added"; count: number; bookIds: string[] }
 export type InvokeResult = { ok: true; recipients: number } | { ok: false; error: string };
 
 export const DEFAULT_LIMIT = 50;
@@ -27,23 +27,23 @@ function json(statusCode: number, body: unknown): APIGatewayProxyResultV2 {
 
 function parseIndexerEvent(ev: Record<string, unknown>): IndexerEvent | string {
   if (ev.source !== "indexer") return "source must be 'indexer'";
-  if (ev.type !== "books_added") return "type must be 'books_added'";
+  if (ev.type !== "books_added" && ev.type !== "models_added") return "type must be 'books_added' or 'models_added'";
   if (!Number.isInteger(ev.count) || (ev.count as number) < 1) return "count must be an integer >= 1";
   const ids = ev.bookIds;
   if (!Array.isArray(ids) || ids.length > MAX_BOOK_IDS || !ids.every((x) => typeof x === "string" && x.length > 0)) {
     return `bookIds must be up to ${MAX_BOOK_IDS} non-empty strings`;
   }
-  return { source: "indexer", type: "books_added", count: ev.count as number, bookIds: ids as string[] };
+  return { source: "indexer", type: ev.type, count: ev.count as number, bookIds: ids as string[] };
 }
 
 async function handleInvoke(ev: Record<string, unknown>, deps: Deps): Promise<InvokeResult> {
   const parsed = parseIndexerEvent(ev);
   if (typeof parsed === "string") return { ok: false, error: parsed };
   try {
-    const recipients = await deps.notify("books_added", { count: parsed.count, bookIds: parsed.bookIds }, "everyone");
+    const recipients = await deps.notify(parsed.type, { count: parsed.count, bookIds: parsed.bookIds }, "everyone");
     return { ok: true, recipients };
   } catch (e) {
-    console.error("books_added fan-out failed:", e);
+    console.error(`${parsed.type} fan-out failed:`, e);
     return { ok: false, error: (e as Error).message };
   }
 }

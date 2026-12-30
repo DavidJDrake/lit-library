@@ -163,3 +163,48 @@ def test_an_unreadable_catalog_counts_every_new_copy_with_a_warning(tmp_path):
     assert r.returncode == 0
     assert json.loads(r.stdout)["count"] == 2
     assert "warning" in r.stderr
+
+
+# ---- models (kind: "model") ----
+def _cat(tmp_path, books):
+    cat = tmp_path / "catalog.json"
+    cat.write_text(json.dumps({"books": books}))
+    return cat
+
+
+def _dry_payloads(r):
+    return [json.loads(l) for l in r.stdout.splitlines() if l.startswith("{")]
+
+
+def test_split_by_kind_models_skip_the_edition_filter():
+    m = load_module()
+    books = [{"id": "bk", "editionId": "bk"}, {"id": "cp", "editionId": "bk"}, {"id": "md", "kind": "model", "editionId": "md"}]
+    assert m.split_new_ids(["bk", "cp", "md"], books) == (["bk"], ["md"])
+    assert m.split_new_ids(["bk", "md"], None) == (["bk", "md"], [])
+    assert m.build_payload(["md"], "models_added") == {"source": "indexer", "type": "models_added", "count": 1, "bookIds": ["md"]}
+
+
+def test_models_only_publish_sends_models_added_and_no_books_added(tmp_path):
+    cat = _cat(tmp_path, [{"id": "old", "editionId": "old"}, {"id": "m1", "kind": "model", "editionId": "m1"}])
+    r = run(tmp_path, {"old": "x"}, {"old": "x", "m1": "y"}, "--dry-run", "--catalog", str(cat))
+    assert r.returncode == 0
+    assert _dry_payloads(r) == [{"source": "indexer", "type": "models_added", "count": 1, "bookIds": ["m1"]}]
+    assert "0 new books" not in r.stdout
+
+
+def test_mixed_publish_sends_both(tmp_path):
+    cat = _cat(tmp_path, [{"id": "b1", "editionId": "b1"}, {"id": "cp", "editionId": "b1"},
+                          {"id": "m1", "kind": "model", "editionId": "m1"}, {"id": "m2", "kind": "model", "editionId": "m2"}])
+    r = run(tmp_path, {}, {"b1": "y", "cp": "y", "m1": "y", "m2": "y"}, "--dry-run", "--catalog", str(cat))
+    assert r.returncode == 0
+    p = {x["type"]: x for x in _dry_payloads(r)}
+    assert p["books_added"]["bookIds"] == ["b1"] and p["books_added"]["count"] == 1
+    assert p["models_added"]["bookIds"] == ["m1", "m2"] and p["models_added"]["count"] == 2
+
+
+def test_models_payload_caps_ids_at_20(tmp_path):
+    ids = [f"m{i:02d}" for i in range(25)]
+    cat = _cat(tmp_path, [{"id": i, "kind": "model", "editionId": i} for i in ids])
+    r = run(tmp_path, {}, {i: "y" for i in ids}, "--dry-run", "--catalog", str(cat))
+    (p,) = _dry_payloads(r)
+    assert p["type"] == "models_added" and p["count"] == 25 and len(p["bookIds"]) == 20

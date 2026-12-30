@@ -31,6 +31,10 @@ const RENDERERS: Record<Notification["type"], (p: Record<string, unknown>, ctx: 
     const count = Number(p.count) || 0;
     return { icon: "📚", text: `${count} new ${count === 1 ? "book" : "books"} added`, href: "/" };
   },
+  models_added: (p) => {
+    const count = Number(p.count) || 0;
+    return { icon: "🧩", text: `${count} new ${count === 1 ? "model" : "models"} added`, href: "/models" };
+  },
   category_created: (p) => ({ icon: "🏷️", text: `New category "${str(p.name)}"`, href: categoryHref(p.name) }),
   kindle_bounce: (p, ctx) => {
     const title = typeof p.bookId === "string" ? ctx.titleOf(p.bookId) : undefined;
