@@ -258,3 +258,39 @@ def test_missing_api_key_env_var_passes_none(tmp_path, s3, make_epub, monkeypatc
 
     assert rc == 0
     assert captured.get("google_books_api_key") is None
+
+
+def test_ingest_models_requires_models_inbox_root(tmp_path, seeded, capsys):
+    assert main(["ingest-models", "--config", str(seeded)]) == 2
+    assert "models_inbox_root" in capsys.readouterr().err
+
+
+def test_ingest_models_refuses_missing_manifest(tmp_path, s3, capsys):
+    inbox = tmp_path / "models"
+    inbox.mkdir()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({"models_inbox_root": str(inbox), "output_dir": "out",
+                                   "metadata_dir": "metadata", "books_bucket": BUCKET}))
+    assert main(["ingest-models", "--config", str(cfg)]) == 2
+    assert "manifest" in capsys.readouterr().err
+
+
+def test_ingest_models_prints_report(tmp_path, s3, capsys):
+    import zipfile
+    from ebook_indexer.manifest import Manifest, save_manifest
+    inbox = tmp_path / "models"
+    (inbox / "Coll").mkdir(parents=True)
+    with zipfile.ZipFile(inbox / "Coll" / "Goblin.zip", "w") as zf:
+        zf.writestr("a.stl", "solid a\nendsolid a\n")
+    (inbox / "stray.txt").write_text("x")
+    save_manifest(s3, BUCKET, Manifest())
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({"models_inbox_root": str(inbox), "output_dir": "out",
+                                   "metadata_dir": "metadata", "books_bucket": BUCKET}))
+    rc = main(["ingest-models", "--config", str(cfg)])
+    cap = capsys.readouterr()
+    assert rc == 1
+    for line in ("added: 1", "updated: 0", "duplicates: 0", "previews updated: 0"):
+        assert line in cap.out
+    assert "failed: stray.txt: not a set" in cap.err
+    assert (BUCKET, "models/Coll/Goblin.zip") in s3.objects

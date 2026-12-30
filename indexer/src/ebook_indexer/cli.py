@@ -12,6 +12,7 @@ from .enrich import Enricher
 from .grouping_report import render_report
 from .hashes import HashCache
 from .ingest import ingest_inbox
+from .model_ingest import ingest_models
 from .migrate import EmptyScan, diff_catalogs, migrate
 from .manifest import Manifest, ManifestConflict, ManifestMissing, cover_key, load_manifest
 from .pipeline import build_books, records_from_disk, records_from_manifest
@@ -87,6 +88,10 @@ def main(argv: list[str] | None = None) -> int:
         "ingest", help="upload new books from the inbox to S3 and record them in the manifest")
     p_ingest.add_argument("--config", required=True, type=Path)
 
+    p_models = sub.add_parser(
+        "ingest-models", help="upload 3D-print model sets from the models inbox to S3")
+    p_models.add_argument("--config", required=True, type=Path)
+
     p_remove = sub.add_parser("remove", help="remove a book from S3 and the manifest, by id or path")
     p_remove.add_argument("--config", required=True, type=Path)
     p_remove.add_argument("target", help="book id, or rel_path as shown in the manifest")
@@ -124,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     s3 = None
-    if args.command in ("index", "ingest", "remove", "grouping-report", "migrate", "verify-migration", "restore"):
+    if args.command in ("index", "ingest", "ingest-models", "remove", "grouping-report", "migrate", "verify-migration", "restore"):
         import boto3
 
         s3 = boto3.client("s3", region_name=cfg.aws_region)
@@ -211,6 +216,31 @@ def main(argv: list[str] | None = None) -> int:
             print(d)
         print(f"{len(diffs)} difference(s)" if diffs else f"catalogues match ({len(disk_books)} books)")
         return 1 if diffs else 0
+
+    if args.command == "ingest-models":
+        if cfg.models_inbox_root is None:
+            print("models_inbox_root must be set in config", file=sys.stderr)
+            return 2
+        if not cfg.models_inbox_root.is_dir():
+            print(f"models_inbox_root {cfg.models_inbox_root} does not exist or is not a directory; "
+                  "create it or fix models_inbox_root in the config", file=sys.stderr)
+            return 2
+        manifest = _load_or_refuse(s3, cfg.books_bucket, "ingest-models", allow_empty=True)
+        if manifest is None:
+            return 2
+        try:
+            report = ingest_models(cfg.models_inbox_root, s3, cfg.books_bucket, manifest,
+                                   date.today().isoformat())
+        except ManifestConflict as exc:
+            print(f"manifest conflict: {exc}; re-run ingest-models", file=sys.stderr)
+            return 1
+        print(f"added: {len(report.added)}")
+        print(f"updated: {len(report.updated)}")
+        print(f"duplicates: {len(report.duplicates)}")
+        print(f"previews updated: {len(report.previews_updated)}")
+        for path, reason in report.failed:
+            print(f"failed: {path}: {reason}", file=sys.stderr)
+        return 1 if report.failed else 0
 
     if args.command == "ingest":
         if cfg.inbox_root is None:
