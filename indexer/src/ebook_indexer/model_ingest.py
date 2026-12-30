@@ -99,20 +99,46 @@ def _delete_folder_set(inbox: Path, folder: Path, coll: str, set_name: str,
         aside = inbox / STAGING / coll / f"{set_name}.deleting{n}"
     aside.parent.mkdir(parents=True, exist_ok=True)
     os.rename(folder, aside)
-    changed = False
-    for dirpath, dirs, files in os.walk(aside, followlinks=False):
-        dirs[:] = [d for d in dirs if not _is_junk(d)]
-        for name in files:
-            p = Path(dirpath) / name
-            if _is_junk(name) or p.is_symlink():
-                continue
-            st = p.stat()
-            if zipped.get(p.relative_to(aside).as_posix()) != (st.st_size, st.st_mtime_ns):
-                changed = True
-    if changed:
-        os.rename(aside, folder)  # back where it was, so the next run sees the full set
-        raise ValueError("folder changed during ingest; left in place")
-    shutil.rmtree(aside)
+    try:
+        changed = False
+        for dirpath, dirs, files in os.walk(aside, followlinks=False):
+            dirs[:] = [d for d in dirs if not _is_junk(d)]
+            for name in files:
+                p = Path(dirpath) / name
+                if _is_junk(name) or p.is_symlink():
+                    continue
+                try:
+                    st = p.stat()
+                except OSError:
+                    changed = True  # vanished or unreadable: not what was zipped
+                    continue
+                if zipped.get(p.relative_to(aside).as_posix()) != (st.st_size, st.st_mtime_ns):
+                    changed = True
+        if not changed:
+            try:
+                shutil.rmtree(aside)
+            except Exception as exc:
+                raise OSError(f"could not finish deleting; leftovers are in {aside}: {exc}") from exc
+            return
+    except OSError as exc:
+        if "leftovers are in" in str(exc):
+            raise
+        err: Exception = exc
+    else:
+        err = ValueError("folder changed during ingest")
+    # Put it back so nothing is stranded: original path, else <set>.recovered[N].
+    dest = folder
+    n = 0
+    while dest.exists() or dest.is_symlink():
+        n += 1
+        dest = folder.with_name(f"{set_name}.recovered" + (str(n) if n > 1 else ""))
+    try:
+        os.rename(aside, dest)
+    except OSError as exc2:
+        raise OSError(f"{err}; could not move files back, they are in {aside}: {exc2}") from exc2
+    if dest == folder:
+        raise ValueError(f"{err}; left in place")
+    raise ValueError(f"{err}; original path was taken, files are now in {dest}")
 
 
 def _delete_local(inbox: Path, path: Path) -> None:
@@ -186,6 +212,10 @@ def ingest_models(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) 
                 return
             target = dup.rel_path if dup is not None else rel
             key = dup.s3_key if dup is not None else rel
+            previous = manifest.entries.get(target)
+            if previous is not None and previous.kind != "model":
+                previous = None
+                raise ValueError(f"{target} collides with a non-model manifest entry")
             part_count, file_types = _zip_parts(zip_path)  # also rejects a corrupt ZIP
 
             webp = None
@@ -206,10 +236,6 @@ def ingest_models(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) 
             if webp is not None:
                 s3.put_object(Bucket=bucket, Key=cover_key(sha), Body=webp,
                               ContentType="image/webp")
-            previous = manifest.entries.get(target)
-            if previous is not None and previous.kind != "model":
-                previous = None
-                raise ValueError(f"{target} collides with a non-model manifest entry")
             entry = ManifestEntry(
                 id=previous.id if previous else book_id(coll, normalize_name(set_name)),
                 kind="model", bundle=previous.bundle if previous else coll,

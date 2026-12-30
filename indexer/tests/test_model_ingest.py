@@ -1,4 +1,5 @@
 import hashlib
+from pathlib import Path
 import io
 import zipfile
 
@@ -349,3 +350,61 @@ def test_heal_keeps_existing_id_and_title(tmp_path):
     e = m.entries["models/Coll/Goblin.zip"]
     assert (e.id, e.added_at, e.meta["title"]) == (old.id, "2026-01-01", "Goblin")
     assert "models/Coll/Other_Name.zip" not in m.entries
+
+
+def test_original_path_retaken_moves_files_to_recovered(tmp_path, monkeypatch):
+    folder = make_folder(tmp_path / "Coll" / "Dragon")
+    s3, m = fresh()
+    real_build = model_ingest._build_zip
+    real_rename = model_ingest.os.rename
+
+    def build_then_add(f, dest):
+        stats = real_build(f, dest)
+        (f / "late.stl").write_bytes(b"late arrival")
+        return stats
+
+    def rename_then_retake(src, dst):
+        real_rename(src, dst)
+        if Path(src) == folder:
+            folder.mkdir()
+            (folder / "new.stl").write_bytes(b"new writer")
+    monkeypatch.setattr(model_ingest, "_build_zip", build_then_add)
+    monkeypatch.setattr(model_ingest.os, "rename", rename_then_retake)
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    recovered = tmp_path / "Coll" / "Dragon.recovered"
+    assert (recovered / "late.stl").read_bytes() == b"late arrival"
+    assert (folder / "new.stl").exists()
+    assert len(report.failed) == 1 and str(recovered) in report.failed[0][1]
+    assert not list((tmp_path / ".staging").rglob("*.stl"))
+
+
+def test_stat_failure_counts_as_changed_and_restores(tmp_path, monkeypatch):
+    folder = make_folder(tmp_path / "Coll" / "Dragon")
+    s3, m = fresh()
+    real_walk = model_ingest.os.walk
+
+    def walk_then_vanish(top, **kw):
+        listing = list(real_walk(top, **kw))
+        if str(top).endswith(".deleting"):
+            (Path(top) / "a.stl").unlink()
+        return iter(listing)
+    monkeypatch.setattr(model_ingest.os, "walk", walk_then_vanish)
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    # os.walk is also used while zipping; the vanished file only matters for the delete walk
+    assert len(report.failed) == 1 and "left in place" in report.failed[0][1]
+    assert (folder / "sub" / "b.3mf").exists()
+    assert not list((tmp_path / ".staging").rglob("*.3mf"))
+
+
+def test_non_model_collision_uploads_nothing(tmp_path):
+    s3, m = fresh()
+    book = ManifestEntry(id="b1", kind="book", bundle="models", rel_path="models/Coll/Goblin.zip",
+                         format="zip", size=1, sha256="f" * 64, s3_key="books/x",
+                         added_at="2026-01-01", updated_at=None, meta={})
+    m.entries[book.rel_path] = book
+    z = make_zip(tmp_path / "Coll" / "Goblin.zip")
+    puts_before = len(s3.objects)
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert len(report.failed) == 1 and "collides" in report.failed[0][1]
+    assert s3.uploads == [] and len(s3.objects) == puts_before and z.exists()
+    assert m.entries[book.rel_path] is book
