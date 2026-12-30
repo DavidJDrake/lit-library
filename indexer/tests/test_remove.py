@@ -159,3 +159,26 @@ def test_manifest_conflict_after_deletes_propagates_with_removed():
         "books/Bundle/EPUB/Book.epub", "books/Bundle/PDF/Book.pdf"]
     # the stored manifest was not overwritten
     assert s3.objects[("bkt", MANIFEST_KEY)] == (b"{}", '"etag-0"')
+
+
+def model_entry(rel_path: str, model_id: str, sha: str) -> ManifestEntry:
+    return ManifestEntry(
+        id=model_id, kind="model", bundle=rel_path.split("/")[1], rel_path=rel_path,
+        format="zip", size=10, sha256=sha, s3_key=rel_path,
+        added_at="2026-12-29", updated_at=None, meta={"title": "Goblin"},
+    )
+
+
+def test_remove_model_entry_by_id_and_rel_path():
+    for target in ("id-model", "models/Coll/Goblin.zip"):
+        s3 = FakeS3()
+        model = model_entry("models/Coll/Goblin.zip", "id-model", "d" * 64)
+        book = entry("Bundle/EPUB/Book.epub", "id-book", "epub", "a" * 64)
+        m = manifest_with(model, book)
+
+        removed = remove_items(s3, "bkt", m, target)
+
+        assert removed == ["models/Coll/Goblin.zip"]
+        assert s3.deleted == [{"Bucket": "bkt", "Key": "models/Coll/Goblin.zip"}]
+        assert set(m.entries) == {"Bundle/EPUB/Book.epub"}
+        assert s3.stored_manifest_rel_paths() == ["Bundle/EPUB/Book.epub"]

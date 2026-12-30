@@ -514,6 +514,99 @@ after the manifest is saved), `index`, `publish`, the new-books notification
 and `scripts/backup.sh`. If `ingest` reports a `likely replacement`, check it
 and use `remove` for the old copy.
 
+**Adding models.** 3D-print model sets (STL/3MF/OBJ packs) go through a
+separate inbox and are stored under `models/<collection>/<set>.zip` in the books
+bucket. Design: `docs/superpowers/specs/2026-12-26-3d-models-design.md`.
+
+Prerequisites, both required before the first models publish:
+
+- The S3-master migration (step 6) must have run. `ingest-models` and `index`
+  need the manifest, and refuse (exit 2) without one.
+- Redeploy the notifications Lambda (admin, `cdk deploy`). Until it is
+  redeployed it refuses the `models_added` notification; the publish still
+  succeeds and only a warning is printed.
+
+Set `models_inbox_root` in `config.yaml` (the commented example is in
+`config.example.yaml`). When it is set, `scripts/publish-new.sh` runs
+`ingest-models` after `ingest`; you can also run it alone:
+
+```bash
+cd indexer
+AWS_PROFILE=lit-publisher .venv/bin/python -m ebook_indexer ingest-models --config ../config.yaml
+```
+
+*Inbox layout.* One folder per collection (a bundle, a Patreon month, a
+vendor), and in it one entry per set, either a ZIP or a folder:
+
+```
+models-inbox/
+  Lovecraftian Horrors/
+    Deep_One.zip            # a ZIP set
+    Deep_One.jpg            # optional sidecar preview for that set
+    Shoggoth/               # a folder set: zipped for you, structure kept
+      body.stl
+      supports/arm.3mf
+```
+
+The set name is the ZIP's stem or the folder's name, and it becomes the title
+(cleaned up) and, with the collection, the item id. Symlinks, `.DS_Store`,
+`__MACOSX` and `._*` files are skipped. A ZIP is uploaded as it is; a folder is
+zipped deterministically first. A set with the same name and new content updates
+the existing item (same id and added date); identical content is a duplicate and
+its inbox copy is deleted once S3 is confirmed current. Local files are deleted
+only after the manifest is saved.
+
+*Sidecar preview.* A sidecar image `<set>.jpg|jpeg|png|webp` next to the set
+wins over any image inside the ZIP; without one the indexer picks an image from
+the ZIP, then renders the largest STL/3MF/OBJ, then shows a placeholder (a
+broken preview never blocks a set). The sidecar is deleted only once it has
+been uploaded as the preview. A sidecar dropped on its own later, matching the
+name of a set already in the library, updates just that set's preview without
+re-uploading the set. An unreadable sidecar is kept in the inbox and reported
+as `sidecar image unreadable`.
+
+*Metadata.* Optional `metadata/models-overrides.yaml`, keyed by collection name
+(applies to every set in it) or by item id (wins over the collection):
+
+```yaml
+Lovecraftian Horrors:        # collection-wide
+  creator: Example Miniatures
+  source: Humble Bundle
+  scale: 32mm
+  supported: true
+  type: Miniatures           # Miniatures | Terrain | Props | Other
+3f2a9c1b7d4e8a05:            # one item id, from catalog.json
+  title: Deep One (Pre-supported)
+  supported: true
+```
+
+Then run `publish-new.sh` as usual. Models appear only in the Models view, and
+the notification says "N new models". `remove <id-or-rel-path>` and
+`restore --to` work on model entries exactly as on books.
+
+*If ingest-models reports a problem.* Nothing is deleted from the inbox until
+the manifest is saved, so every failure is safe to fix and re-run.
+
+- `folder changed during ingest; left in place`: files were edited while the
+  set was being zipped, so the upload may not match the folder. The folder is
+  back at its original path. Re-run `ingest-models`; the set uploads again as
+  an update.
+- `<set>.recovered` (or `.recovered2`...) folders: the folder was moved aside
+  to be deleted, found changed, and put back, but its original path was taken
+  by something new. Check what is in it, then move what you want back into the
+  collection folder as the set and re-run, or delete the `.recovered` folder
+  if the set is already in the library.
+- `.staging` leftovers in the models inbox: scratch space, never scanned as a
+  set. A `.staging/<collection>/<set>.deleting` folder means the upload
+  succeeded and the manifest is saved, but removing the local folder was
+  interrupted; the message names the folder. Its contents were uploaded, so
+  delete the leftovers by hand. If the message says `could not move files
+  back`, the folder was found changed first: compare it with the set before
+  deleting, since the changes were not uploaded. A stray `<set>.zip` in `.staging` is a temporary ZIP from a crashed
+  run and is also safe to delete.
+- `not a set`: a loose file at the top of the inbox or a non-ZIP file in a
+  collection. It is left alone; move or delete it.
+
 **Remove a book.** Use the book id or its `rel_path` from the manifest:
 
 ```bash
