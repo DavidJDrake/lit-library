@@ -23,6 +23,17 @@ describe("buildOpdsFeed", () => {
     }]);
   });
 
+  it("keeps 3D-model entries out of the feed", () => {
+    const catalog: Catalog = {
+      books: [
+        { id: "b1", title: "One", formats: [{ type: "epub", size: 1, s3Key: "k1" }] },
+        { id: "m1", kind: "model", title: "Dragon", formats: [{ type: "zip", size: 5, s3Key: "models/Coll/Dragon.zip" }] },
+      ],
+    };
+    const feed = buildOpdsFeed(catalog, "Lib", links);
+    expect(feed.publications.map((p) => p.metadata.title)).toEqual(["One"]);
+  });
+
   it("lists every book in the catalogue", () => {
     const catalog: Catalog = {
       books: [
