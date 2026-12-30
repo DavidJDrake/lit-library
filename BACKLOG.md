@@ -341,6 +341,28 @@ impossible to get wrong. Start with the simple option; the tasks above work eith
 **Effort:** L. The extraction cache and the S3 scan are the core. The staging flow and the
 second copy are what make it safe to delete the local files.
 
+### 39. Fetch 3D-model sets on request
+
+**Goal:** a reader asks for a model set that is not stored, and the library fetches it from
+the vendor and notifies them, instead of every set being stored up front.
+
+**Why:** deferred, not rejected, when the 3D-models feature was designed. Storing every set
+costs about $0.004/GB-month in Intelligent-Tiering (roughly $4/month for 1 TB), which is
+cheaper than the infrastructure remote fetch needs. Revisit if the storage bill or the size
+of the collections justifies it. The catalogue already keeps a set's file location as a
+field, so a "remote" item type can slot in without reshaping it.
+Spec: [`docs/superpowers/specs/2026-12-26-3d-models-design.md`](docs/superpowers/specs/2026-12-26-3d-models-design.md)
+(see "Approaches considered" for the decisions already made).
+
+- [ ] On-demand Fargate fetcher (not Lambda: 15-minute and 10 GB limits) writing to a 7-day
+  S3 cache, with the requester notified when it lands
+- [ ] Per-source logins from AWS addresses (captcha and new-device email risk), session
+  persistence, and credentials from three 1Password vaults (`secure-browser`, `shared`, `lit`)
+- [ ] Change the root-owned secure-browser helper to read a list of vaults (reviewed and
+  installed by Jay)
+
+**Effort:** L.
+
 ## Product polish
 
 _(none queued)_

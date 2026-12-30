@@ -13,6 +13,10 @@ describe("renderNotification", () => {
     expect(renderNotification(mk("suggestion_pending", { suggestionId: "s", name: "Cosmic Horror", bookId: "zz", suggestedBy: "zach@example.com", status: "accepted" }), ctx))
       .toEqual({ icon: "💡", text: 'zach suggested "Cosmic Horror"', href: "/?category=Cosmic%20Horror" });
   });
+  it("models_added singular and plural, linking to /models", () => {
+    expect(renderNotification(mk("models_added", { count: 5, bookIds: [] }), ctx)).toEqual({ icon: "🧩", text: "5 new models added", href: "/models" });
+    expect(renderNotification(mk("models_added", { count: 1, bookIds: [] }), ctx)).toEqual({ icon: "🧩", text: "1 new model added", href: "/models" });
+  });
   it("suggestion_resolved, books_added, category_created, unknown", () => {
     expect(renderNotification(mk("suggestion_resolved", { suggestionId: "s", name: "Poetry", status: "accepted", resolvedBy: "jay@example.com" }), ctx))
       .toEqual({ icon: "✅", text: 'Your suggestion "Poetry" was accepted by jay', href: "/?category=Poetry" });

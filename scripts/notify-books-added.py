@@ -4,9 +4,10 @@
 Run by scripts/publish-new.sh after a successful publish. Computes which books
 are new: added.json keys now vs. a snapshot taken before the run, counting only
 copies that start a new edition (catalog.json editionId equals the id), since a
-copy joining an existing edition is not news. Invokes the notifications Lambda
+copy joining an existing edition is not news. 3D-model sets (catalog.json kind
+"model") are counted apart, with no edition filter. Invokes the notifications Lambda
 (stack output NotificationsFunctionName) so everyone gets a "N new books added"
-notification. Never fails the publish: any problem is a warning and exit 0.
+and/or "N new models added" notification. Never fails the publish: any problem is a warning and exit 0.
 
 Usage: scripts/notify-books-added.py --before before.json --added metadata/added.json
                                      [--catalog out/catalog.json] [--outputs infra/outputs.json]
@@ -39,6 +40,17 @@ def new_edition_ids(new_ids: list[str], catalog_books: list | None) -> list[str]
     return [i for i in new_ids if edition_of.get(i, i) == i]
 
 
+def split_new_ids(new_ids: list[str], catalog_books: list | None) -> tuple[list[str], list[str]]:
+    """(new book editions, new models). Models are told apart by catalog kind and skip the edition
+    filter (their editionId is their id). Without a catalog everything counts as a book."""
+    if catalog_books is None:
+        return new_ids, []
+    model_ids = {b["id"] for b in catalog_books if isinstance(b, dict) and b.get("kind") == "model" and "id" in b}
+    models = [i for i in new_ids if i in model_ids]
+    books = new_edition_ids([i for i in new_ids if i not in model_ids], catalog_books)
+    return books, models
+
+
 def load_catalog_books(path: str, explicit: bool) -> list | None:
     p = Path(path)
     if not p.exists() and not explicit:
@@ -55,8 +67,8 @@ def load_catalog_books(path: str, explicit: bool) -> list | None:
     return books
 
 
-def build_payload(new_ids: list[str]) -> dict:
-    return {"source": "indexer", "type": "books_added", "count": len(new_ids), "bookIds": new_ids[:MAX_BOOK_IDS]}
+def build_payload(new_ids: list[str], type_: str = "books_added") -> dict:
+    return {"source": "indexer", "type": type_, "count": len(new_ids), "bookIds": new_ids[:MAX_BOOK_IDS]}
 
 
 def main(argv: list[str]) -> int:
@@ -67,6 +79,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--outputs", default=str(ROOT / "infra" / "outputs.json"))
     ap.add_argument("--region", default="us-east-1")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--count-only", action="store_true",
+                    help="print 'new books: N' (left out when only models are new) and 'new models: N' "
+                         "(every non-model new id is a book) and exit")
     args = ap.parse_args(argv[1:])
 
     try:
@@ -82,18 +97,26 @@ def main(argv: list[str]) -> int:
     if not isinstance(added, dict):
         return warn(f"{args.added} is not a JSON object (got {type(added).__name__}); books-added notification skipped")
     ids = new_book_ids(before, added)
+    if args.count_only:
+        models = split_new_ids(ids, load_catalog_books(args.catalog or str(ROOT / "out" / "catalog.json"), explicit=False))[1]
+        n_books = len(ids) - len(models)
+        if n_books or not models:  # a models-only publish never says "new books: 0"
+            print(f"new books: {n_books}")
+        print(f"new models: {len(models)}")
+        return 0
     if not ids:
-        print("no new books; nothing to notify")
+        print("no new books or models; nothing to notify")
         return 0
     catalog_books = load_catalog_books(args.catalog or str(ROOT / "out" / "catalog.json"), explicit=bool(args.catalog))
-    editions = new_edition_ids(ids, catalog_books)
-    if not editions:
+    editions, models = split_new_ids(ids, catalog_books)
+    if not editions and not models:
         copies = "copy" if len(ids) == 1 else "copies"
         print(f"no new editions ({len(ids)} new {copies} joined existing editions); nothing to notify")
         return 0
-    payload = build_payload(editions)
+    payloads = [build_payload(x, t) for x, t in ((editions, "books_added"), (models, "models_added")) if x]
     if args.dry_run:
-        print(json.dumps(payload))
+        for payload in payloads:
+            print(json.dumps(payload))
         return 0
 
     try:
@@ -109,15 +132,22 @@ def main(argv: list[str]) -> int:
         return warn(f"could not find NotificationsFunctionName in {args.outputs} ({e}); books-added notification skipped")
     try:
         import boto3
-        out = boto3.client("lambda", region_name=args.region).invoke(FunctionName=fn, Payload=json.dumps(payload).encode())
-        result = json.loads(out["Payload"].read() or b"{}")
+        client = boto3.client("lambda", region_name=args.region)
     except Exception as e:  # noqa: BLE001 — anything here is a warning by design
         return warn(f"invoke failed ({e}); books-added notification skipped")
-    if not result.get("ok"):
-        return warn(f"notifications Lambda refused the event: {result}")
-    print(f"notified {result.get('recipients', '?')} recipient(s): {payload['count']} new books")
+    for payload in payloads:
+        noun = "books" if payload["type"] == "books_added" else "models"
+        try:
+            out = client.invoke(FunctionName=fn, Payload=json.dumps(payload).encode())
+            result = json.loads(out["Payload"].read() or b"{}")
+        except Exception as e:  # noqa: BLE001
+            warn(f"invoke failed ({e}); new-{noun} notification skipped")
+            continue
+        if not result.get("ok"):
+            warn(f"notifications Lambda refused the event: {result}")
+            continue
+        print(f"notified {result.get('recipients', '?')} recipient(s): {payload['count']} new {noun}")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv))

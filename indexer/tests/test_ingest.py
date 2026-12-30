@@ -312,3 +312,43 @@ def test_symlinked_files_are_skipped_and_targets_survive(tmp_path):
     assert t_new.read_bytes() == b"new" and t_dup.read_bytes() == b"dup"
     assert len(s3.uploads) == n and report.duplicates == []
     assert list(m.entries) == ["B/real.epub"]
+
+
+def _model_entry(rel="models/Coll/Goblin.zip", sha256="m" * 64, id="mid", bundle="Coll"):
+    return ManifestEntry(id=id, kind="model", bundle=bundle, rel_path=rel, format="zip", size=4,
+                         sha256=sha256, s3_key=rel, added_at="2026-01-01", updated_at=None,
+                         meta={"title": "Goblin", "has_cover": False})
+
+
+def test_sha_match_with_a_model_whose_s3_copy_is_missing_is_a_new_book(tmp_path):
+    s3, m = fresh()
+    model = _model_entry(sha256=sha(b"same"))  # no S3 object: "not current"
+    m.entries[model.rel_path] = model
+    put(tmp_path, "B/pack.zip", b"same")
+    report = ingest_inbox(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed == [] and report.added == ["B/pack.zip"] and report.updated == []
+    assert m.entries[model.rel_path] is model and model.kind == "model"
+    assert m.entries["B/pack.zip"].kind == "book"
+    assert [u["Key"] for u in s3.uploads] == ["books/B/pack.zip"]
+
+
+def test_book_rel_path_colliding_with_a_model_is_refused(tmp_path):
+    s3, m = fresh()
+    model = _model_entry()
+    m.entries[model.rel_path] = model
+    p = put(tmp_path, "models/Coll/Goblin.zip", b"other")
+    report = ingest_inbox(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed == [("models/Coll/Goblin.zip",
+                              "ValueError: models/Coll/Goblin.zip collides with a non-book manifest entry")]
+    assert s3.uploads == [] and p.exists() and m.entries[model.rel_path] is model
+
+
+def test_book_id_colliding_with_a_model_is_refused(tmp_path):
+    from ebook_indexer.group import book_id
+    s3, m = fresh()
+    model = _model_entry(id=book_id("B", "goblin"), bundle="B", rel="models/B/Goblin.zip")
+    m.entries[model.rel_path] = model
+    p = put(tmp_path, "B/Goblin.epub", b"book bytes")
+    report = ingest_inbox(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed == [("B/Goblin.epub", "ValueError: id collides with models/B/Goblin.zip")]
+    assert s3.uploads == [] and p.exists()

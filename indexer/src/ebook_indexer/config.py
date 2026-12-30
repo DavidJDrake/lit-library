@@ -8,6 +8,7 @@ import yaml
 class Config:
     library_root: Path | None  # only migrate / verify-migration read the local library
     inbox_root: Path | None
+    models_inbox_root: Path | None
     output_dir: Path
     metadata_dir: Path
     aws_region: str
@@ -28,6 +29,7 @@ def load_config(path: Path) -> Config:
     return Config(
         library_root=Path(raw["library_root"]) if raw.get("library_root") else None,
         inbox_root=Path(raw["inbox_root"]) if raw.get("inbox_root") else None,
+        models_inbox_root=Path(raw["models_inbox_root"]) if raw.get("models_inbox_root") else None,
         output_dir=_dir("output_dir"),
         metadata_dir=_dir("metadata_dir"),
         aws_region=raw.get("aws_region", "us-east-1"),

@@ -49,6 +49,7 @@ function toPublication(copies: CatalogBook[], links: FeedLinks) {
 export function buildOpdsFeed(catalog: Catalog, title: string, links: FeedLinks) {
   const editions = new Map<string, CatalogBook[]>();
   for (const book of catalog.books) {
+    if (book.kind === "model") continue; // 3D-print sets are not books; keep them out of OPDS readers
     const key = book.editionId ?? book.id;
     const copies = editions.get(key);
     if (copies) copies.push(book);

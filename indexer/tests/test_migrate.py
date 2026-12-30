@@ -214,3 +214,21 @@ def test_dry_run_with_existing_manifest_still_checks_full_parity(tmp_path, make_
     del s3.objects[(BUCKET, "books/Fiction/EPUB/two.epub")]
     report = _run(root, s3, tmp_path, apply=False)
     assert (report.matched, report.uploaded) == (1, ["Fiction/EPUB/two.epub"])
+
+
+def test_verify_migration_ignores_model_entries(tmp_path, make_epub, fake):
+    from ebook_indexer.manifest import ManifestEntry, save_manifest
+    root = _lib(tmp_path, make_epub)
+    cfg = write_config(tmp_path, root)
+    assert main(["migrate", "--config", str(cfg), "--apply"]) == 0
+    m = load_manifest(fake, BUCKET)
+    m.entries["models/Coll/Goblin.zip"] = ManifestEntry(
+        id="m1", kind="model", bundle="Coll", rel_path="models/Coll/Goblin.zip", format="zip",
+        size=5, sha256="e" * 64, s3_key="models/Coll/Goblin.zip", added_at="2026-12-29",
+        updated_at=None, meta={"title": "Goblin"})
+    save_manifest(fake, BUCKET, m)
+    assert main(["verify-migration", "--config", str(cfg)]) == 0
+    # the books/ parity listing never sees model keys, so they are not "extra in S3"
+    fake.objects[(BUCKET, "models/Coll/Goblin.zip")] = (b"zip", '"e"')
+    report = _run(root, fake, tmp_path, apply=False)
+    assert report.extra_in_s3 == []

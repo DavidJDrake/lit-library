@@ -8,6 +8,8 @@ dependencies = [
     "requests>=2.34.2",
     "boto3>=1.43.89",
     "PyYAML>=6.0.3",
+    "numpy-stl>=3.2",
+    "matplotlib>=3.10",
 ]
 
 [project.optional-dependencies]

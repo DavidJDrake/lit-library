@@ -7,6 +7,8 @@ import type { OpdsTokenResolver } from "../lambda/download/opds-store";
 const catalog: Catalog = {
   books: [{ id: "abc", title: "Attacking Network Protocols", authors: ["James Forshaw"], formats: [
     { type: "epub", size: 10, s3Key: "books/B/EPUB/anp.epub" },
+  ] }, { id: "mdl", kind: "model", title: "Ancient Dragon: Supported!", formats: [
+    { type: "zip", size: 3_000_000_000, s3Key: "models/Coll/Ancient Dragon.zip" },
   ] }],
 };
 
@@ -61,6 +63,16 @@ describe("POST /api/download", () => {
       format: "epub", title: "Attacking Network Protocols", timestamp: "2026-09-01T12:00:00.000Z",
     });
     expect(events()).toContainEqual(expect.objectContaining({ event: "download.issued", email: "user@example.com", bookId: "abc", format: "epub" }));
+    log.mockRestore();
+  });
+  it("presigns a models/ key for a model's zip, with a .zip filename", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const d = deps();
+    const { status, json } = parse(await handle(event('{"bookId":"mdl","format":"zip"}'), d));
+    expect(status).toBe(200);
+    expect(d.presign).toHaveBeenCalledWith("models/Coll/Ancient Dragon.zip", expect.stringMatching(/\.zip$/));
+    expect(json.filename).toBe("Ancient Dragon Supported.zip");
+    expect(json.filename).toMatch(/\.zip$/);
     log.mockRestore();
   });
   it("400 on a bad body", async () => {

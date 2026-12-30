@@ -159,6 +159,11 @@ so a wrong bucket can never publish an empty catalog. `scripts/publish-new.sh`
 runs ingest, index and publish in one step. `migrate` and `verify-migration`
 are the one-off tools that moved the original on-disk library into S3.
 
+3D-print model sets (STL/3MF/OBJ packs) share the same bucket, manifest and
+catalog. Set `models_inbox_root`, drop sets in, and `ebook_indexer ingest-models`
+uploads them under `models/`; the site gets a Books / Models switch. See "Adding
+models" in [docs/operations/s3-master-runbook.md](docs/operations/s3-master-runbook.md).
+
 ### Protection and restore
 
 - **Versioning plus Object Lock.** The books and backup buckets are versioned

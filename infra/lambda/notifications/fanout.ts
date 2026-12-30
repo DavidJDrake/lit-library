@@ -4,7 +4,7 @@ import { ListUsersCommand, ListUsersInGroupCommand, type UserType } from "@aws-s
 import { BatchWriteCommand, type DynamoDBDocumentClient } from "@aws-sdk/lib-dynamodb";
 import { logEvent } from "../shared/log";
 
-export type NotificationType = "suggestion_pending" | "suggestion_resolved" | "books_added" | "category_created" | "kindle_bounce";
+export type NotificationType = "suggestion_pending" | "suggestion_resolved" | "books_added" | "models_added" | "category_created" | "kindle_bounce";
 export type Recipients = "everyone" | "admins" | string[];
 
 export interface NotificationRow {

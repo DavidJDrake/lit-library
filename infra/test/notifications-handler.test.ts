@@ -98,6 +98,22 @@ describe("direct invoke from the indexer", () => {
     expect(out).toEqual({ ok: true, recipients: 4 });
     expect(d.notify).toHaveBeenCalledWith("books_added", { count: 3, bookIds: ["a", "b", "c"] }, "everyone");
   });
+  it("fans out models_added to everyone", async () => {
+    const d = deps();
+    const out = await handle({ source: "indexer", type: "models_added", count: 2, bookIds: ["m1", "m2"] }, d);
+    expect(out).toEqual({ ok: true, recipients: 4 });
+    expect(d.notify).toHaveBeenCalledWith("models_added", { count: 2, bookIds: ["m1", "m2"] }, "everyone");
+  });
+  it("applies the same validation to models_added", async () => {
+    const d = deps();
+    for (const ev of [
+      { source: "indexer", type: "models_added", count: 0, bookIds: [] },
+      { source: "indexer", type: "models_added", count: 1, bookIds: [7] },
+      { source: "indexer", type: "models_added", count: 1, bookIds: Array.from({ length: 21 }, (_, i) => `m${i}`) },
+      { source: "indexer", type: "models_removed", count: 1, bookIds: ["m"] },
+    ]) expect(await handle(ev, d)).toMatchObject({ ok: false });
+    expect(d.notify).not.toHaveBeenCalled();
+  });
   it("rejects malformed events without writing", async () => {
     const d = deps();
     for (const ev of [

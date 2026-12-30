@@ -206,3 +206,20 @@ def test_cli_apply_prints_each_action(tmp_path, monkeypatch, capsys):
     main(["restore", "--config", write_config(tmp_path), "--to", "2026-12-06T12:00:00Z", "--apply"])
     out = capsys.readouterr().out
     assert "copy-forward books/a v1" in out and "1 copy-forward, 0 delete-marker" in out
+
+
+def test_model_keys_are_restored_like_books():
+    versions = [ver("models/Coll/Goblin.zip", "v1", 1), ver("models/Coll/Goblin.zip", "v2", 8, latest=True),
+                ver("models/Coll/New.zip", "v1", 8, latest=True)]
+    assert plan_restore(versions, [], AT) == [
+        RestoreAction("models/Coll/Goblin.zip", "copy-forward", "v1"),
+        RestoreAction("models/Coll/New.zip", "delete-marker", None)]
+
+
+def test_cli_restore_lists_models_prefix_and_plans_model_keys(tmp_path, monkeypatch, capsys):
+    fake = PagedS3([ver("models/Coll/Goblin.zip", "v1", 1), ver("models/Coll/Goblin.zip", "v2", 8, latest=True)], [])
+    patch_boto(monkeypatch, fake)
+    assert main(["restore", "--config", write_config(tmp_path), "--to", "2026-12-06T12:00:00Z", "--apply"]) == 0
+    assert "copy-forward models/Coll/Goblin.zip v1" in capsys.readouterr().out
+    assert fake.copies == [({"Bucket": "bkt", "Key": "models/Coll/Goblin.zip", "VersionId": "v1"},
+                            "bkt", "models/Coll/Goblin.zip")]

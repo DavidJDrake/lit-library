@@ -9,6 +9,7 @@ const NOW = "2026-09-05T12:00:00.000Z";
 const catalog: Catalog = { books: [
   { id: "b1", title: "Attacking Network Protocols", formats: [{ type: "epub", size: 1000, s3Key: "books/a.epub" }, { type: "pdf", size: 2000, s3Key: "books/a.pdf" }] },
   { id: "big", title: "Huge Atlas", formats: [{ type: "pdf", size: KINDLE_MAX_BYTES + 1, s3Key: "books/big.pdf" }] },
+  { id: "mdl", kind: "model", title: "Dragon", formats: [{ type: "zip", size: 10, s3Key: "models/Coll/Dragon.zip" }] },
   { id: "cbz", title: "Comic", formats: [{ type: "cbz", size: 10, s3Key: "books/c.cbz" }] },
 ] };
 
@@ -212,6 +213,12 @@ describe("send", () => {
     const { json } = parse(await handle(ev("POST", "/api/kindle/send", { bookId: "b1", format: "pdf" }), d));
     expect(json.format).toBe("pdf");
     expect(d.loadObject).toHaveBeenCalledWith("books/a.pdf");
+  });
+  it("400 unsupported for a 3D model, with or without an explicit zip format, and never reads S3", async () => {
+    const d = deps();
+    expect(parse(await handle(ev("POST", "/api/kindle/send", { bookId: "mdl" }), d)).json).toEqual({ error: "unsupported" });
+    expect(parse(await handle(ev("POST", "/api/kindle/send", { bookId: "mdl", format: "zip" }), d)).json).toEqual({ error: "unsupported" });
+    expect(d.loadObject).not.toHaveBeenCalled();
   });
   it("409 no_address, 404 unknown, 400 unsupported, 413 too_large (before reading S3)", async () => {
     expect(parse(await handle(ev("POST", "/api/kindle/send", { bookId: "b1" }), deps({ store: storeStub({ devices: [], defaultDeviceId: null }).store }))).json).toEqual({ error: "no_address" });

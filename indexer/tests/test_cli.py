@@ -258,3 +258,103 @@ def test_missing_api_key_env_var_passes_none(tmp_path, s3, make_epub, monkeypatc
 
     assert rc == 0
     assert captured.get("google_books_api_key") is None
+
+
+def test_ingest_models_requires_models_inbox_root(tmp_path, seeded, capsys):
+    assert main(["ingest-models", "--config", str(seeded)]) == 2
+    assert "models_inbox_root" in capsys.readouterr().err
+
+
+def test_ingest_models_refuses_missing_manifest(tmp_path, s3, capsys):
+    inbox = tmp_path / "models"
+    inbox.mkdir()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({"models_inbox_root": str(inbox), "output_dir": "out",
+                                   "metadata_dir": "metadata", "books_bucket": BUCKET}))
+    assert main(["ingest-models", "--config", str(cfg)]) == 2
+    assert "manifest" in capsys.readouterr().err
+
+
+def test_ingest_models_prints_report(tmp_path, s3, capsys):
+    import zipfile
+    from ebook_indexer.manifest import Manifest, save_manifest
+    inbox = tmp_path / "models"
+    (inbox / "Coll").mkdir(parents=True)
+    with zipfile.ZipFile(inbox / "Coll" / "Goblin.zip", "w") as zf:
+        zf.writestr("a.stl", "solid a\nendsolid a\n")
+    (inbox / "stray.txt").write_text("x")
+    save_manifest(s3, BUCKET, Manifest())
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({"models_inbox_root": str(inbox), "output_dir": "out",
+                                   "metadata_dir": "metadata", "books_bucket": BUCKET}))
+    rc = main(["ingest-models", "--config", str(cfg)])
+    cap = capsys.readouterr()
+    assert rc == 0  # a stray file is a warning: it must not stop the publish
+    for line in ("added: 1", "updated: 0", "duplicates: 0", "previews updated: 0"):
+        assert line in cap.out
+    assert "warning: stray.txt: not a set" in cap.err and "failed" not in cap.err
+    assert (BUCKET, "models/Coll/Goblin.zip") in s3.objects
+
+
+def test_ingest_models_real_failure_exits_1(tmp_path, s3, capsys):
+    from ebook_indexer.manifest import Manifest, save_manifest
+    inbox = tmp_path / "models"
+    (inbox / "Coll").mkdir(parents=True)
+    (inbox / "Coll" / "Broken.zip").write_bytes(b"not a zip")
+    (inbox / "stray.txt").write_text("x")
+    save_manifest(s3, BUCKET, Manifest())
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({"models_inbox_root": str(inbox), "output_dir": "out",
+                                   "metadata_dir": "metadata", "books_bucket": BUCKET}))
+    assert main(["ingest-models", "--config", str(cfg)]) == 1
+    err = capsys.readouterr().err
+    assert "failed: Coll/Broken.zip:" in err and "warning: stray.txt: not a set" in err
+
+
+def test_index_includes_models(tmp_path, seeded, s3):
+    from ebook_indexer.group import book_id, normalize_name
+    from ebook_indexer.manifest import ManifestEntry, cover_key, load_manifest, save_manifest
+    manifest = load_manifest(s3, BUCKET)
+    rel = "models/Coll/deep_one.zip"
+    sha = "c" * 64
+    manifest.entries[rel] = ManifestEntry(
+        id=book_id("Coll", normalize_name("deep_one")), kind="model", bundle="Coll", rel_path=rel,
+        format="zip", size=9, sha256=sha, s3_key=rel, added_at="2026-02-03", updated_at=None,
+        meta={"title": "Deep One", "has_cover": True, "part_count": 2, "file_types": [".stl"]})
+    save_manifest(s3, BUCKET, manifest)
+    from ebook_indexer.covers import thumbnail_webp
+    from PIL import Image
+    import io
+    buf = io.BytesIO(); Image.new("RGB", (8, 8), "red").save(buf, "PNG")
+    s3.objects[(BUCKET, cover_key(sha))] = (thumbnail_webp(buf.getvalue()), '"e"')
+    assert main(["index", "--config", str(seeded), "--skip-enrich"]) == 0
+    data = json.loads((tmp_path / "out" / "catalog.json").read_text())
+    assert len(data["books"]) == 2
+    (m,) = [b for b in data["books"] if b.get("kind") == "model"]
+    assert m["model"]["partCount"] == 2 and m["formats"][0]["s3Key"] == rel
+    import hashlib
+    name = f"{m['id']}-{hashlib.sha256(s3.objects[(BUCKET, cover_key(sha))][0]).hexdigest()[:12]}.webp"
+    assert m["coverUrl"] == f"/covers/{name}"
+    assert (tmp_path / "out" / "covers" / name).exists()
+    assert "kind" not in [b for b in data["books"] if b.get("kind") != "model"][0]
+    added = json.loads((tmp_path / "metadata" / "added.json").read_text())
+    assert added[m["id"]] == "2026-02-03" and len(added) == 2
+
+
+def test_index_keeps_book_cover_when_a_model_id_collides(tmp_path, seeded, s3, capsys):
+    from ebook_indexer.manifest import ManifestEntry, cover_key, load_manifest, save_manifest
+    manifest = load_manifest(s3, BUCKET)
+    (book,) = manifest.entries.values()
+    rel = "models/Coll/clash.zip"
+    manifest.entries[rel] = ManifestEntry(
+        id=book.id, kind="model", bundle="Coll", rel_path=rel, format="zip", size=9,
+        sha256="d" * 64, s3_key=rel, added_at="2026-02-03", updated_at=None,
+        meta={"title": "Clash", "has_cover": True, "part_count": 1, "file_types": [".stl"]})
+    save_manifest(s3, BUCKET, manifest)
+    s3.objects[(BUCKET, cover_key("d" * 64))] = (b"model preview", '"m"')
+    assert main(["index", "--config", str(seeded), "--skip-enrich"]) == 0
+    data = json.loads((tmp_path / "out" / "catalog.json").read_text())
+    assert [b.get("kind", "book") for b in data["books"]] == ["book"]
+    assert "id collides" in capsys.readouterr().err
+    covers = list((tmp_path / "out" / "covers").iterdir())
+    assert all(p.read_bytes() != b"model preview" for p in covers)

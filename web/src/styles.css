@@ -139,3 +139,16 @@ dialog.detail::backdrop { background: rgba(0,0,0,0.5); }
 .opds-actions { display: flex; gap: 0.5rem; margin-top: 0.5rem; }
 .opds-url-row { display: flex; gap: 0.5rem; align-items: center; }
 .opds-url-row input { flex: 1; min-width: 0; padding: 0.5rem 0.6rem; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font-family: monospace; font-size: 0.85rem; }
+.section-switch { display: flex; gap: 0.25rem; margin-left: 1rem; margin-right: auto; }
+.section-switch a { color: var(--muted); text-decoration: none; padding: 0.25rem 0.6rem; border-radius: 6px; }
+.section-switch a[aria-current="page"] { color: inherit; background: var(--border); }
+
+/* Models view: previews are the point, so give them a squarer, larger frame than a book cover. */
+.model-grid { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+.card.model-card .cover { aspect-ratio: 1 / 1; }
+.model-placeholder { font-weight: 600; font-size: 0.95rem; overflow-wrap: anywhere; }
+.model-detail-body { grid-template-columns: minmax(12rem, 22rem) 1fr; }
+.model-facts { margin: 0.75rem 0 0; display: grid; gap: 0.35rem; font-size: 0.9rem; }
+.model-facts div { display: flex; gap: 0.75rem; }
+.model-facts dt { color: var(--muted); min-width: 6.5rem; }
+.model-facts dd { margin: 0; }

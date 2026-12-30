@@ -1,6 +1,7 @@
 # 3D print models in Lit — design
 
-Status: draft for Jay's approval · 2026-12-26
+Status: draft for Jay's approval · 2026-12-26 · revised 2026-12-27 to build on the S3-master
+library (PR #86): S3 is the only copy of every file, so there is no local models folder.
 
 ## Intent
 
@@ -41,16 +42,21 @@ picture is a set nobody picks. The preview image is the most important metadata.
 
 ## Constraints
 
-- Existing architecture stays: static `catalog.json` built by the Python indexer, S3
-  Intelligent-Tiering for files, 15-minute presigned download links from the download Lambda,
+- Builds on the S3-master library (`docs/superpowers/specs/2026-12-26-s3-master-library-design.md`):
+  S3 is the master copy, `manifest/library.json` is the record of what exists, new files arrive
+  through an inbox that is emptied once each upload is verified, and Object Lock plus the weekly
+  retention job protect `books/`, `models/` and `manifest/`. Models add no second copy anywhere.
+- Existing architecture stays: static `catalog.json` built by the Python indexer from the
+  manifest, S3 Intelligent-Tiering for files, 15-minute presigned download links from the download Lambda,
   CloudFront-gated covers, Google sign-in with the SSM allowlist. Running cost stays in the
   low single dollars per month.
 - Sizes are far larger than books. Measured: Humble "Lovecraftian Horrors: STL Miniatures Mega
   Bundle by NSMiniatures" is 17 ZIPs / 53.5 GB (~3 GB per ZIP); "3D Printable Dungeons & Dragon
   Lairs Terrain Bundle" is 43 ZIPs / 7.3 GB. Other sources (Patreon, MyMiniFactory, others on
   disk) are not yet measured. Uploads and downloads of multi-GB single files must work.
-- The home disk has ~204 GB free with the ebook library at 216 GB. Model files need not live
-  on the same disk as the ebooks.
+- Local disk is only a staging area: ~198 GB free on the Linux disk. A set is on disk from
+  download until its upload is verified, then deleted. Large bundles are staged and ingested one
+  collection at a time so staging never needs more than the largest collection (~54 GB).
 - Publishing runs from the main checkout only, via `scripts/publish-new.sh` (Jay has an allow
   rule for it by absolute path).
 
@@ -90,27 +96,42 @@ zipped; builder's call on compression level) so a download is always one file. *
 
 ### Where the files live
 
-A second library root for models, separate from `~/projects/ebooks`, configured in
-`config.yaml` (e.g. `models_root:`). Layout mirrors the books — the top-level folder is the
-collection it came in — with the source recorded alongside:
+Model files live only in S3, in the books bucket under `models/<collection>/<set>.zip`. That
+prefix is already covered by Object Lock retention and by the publisher's permissions from the
+S3-master work, so nothing in infra changes for storage.
+
+New sets arrive through a **models inbox**, a second inbox next to the books one, configured as
+`models_inbox_root` in `config.yaml`. A separate inbox keeps the book scanner from mistaking a
+ZIP of STLs for a comic archive. Its layout is the same as the books inbox: the top-level folder is
+the collection.
 
 ```
-<models_root>/
+<models_inbox_root>/
   Lovecraftian Horrors STL Miniatures by NSMiniatures/     <- collection (Humble bundle)
     Deep One Hybrid.zip                                    <- set
-    ...
+    Deep One Hybrid.jpg                                    <- optional vendor preview
   Loot Studios - 2026-11 Frostfall/                        <- collection (Patreon month)
-    Frost Giant Jarl/                                      <- set as a folder
+    Frost Giant Jarl/                                      <- set as a folder (zipped at ingest)
 ```
 
+Ingest per set: zip a folder set to a temporary file in the inbox → hash → build the preview
+(the only moment the files are local, so it must happen here) → multipart upload to
+`models/...` → verify size and SHA-256 → upload the preview to `manifest/covers/<sha256>.webp` →
+save the manifest → delete the local files. This is the books ingest order, and it keeps the
+same guarantees: no symlinks are followed, unlinks stay inside the inbox, a failure leaves the
+local copy in place, and a duplicate whose S3 copy is missing gets re-uploaded.
+
 The collection's source (Humble, Patreon, MyMiniFactory, Kickstarter, other) and creator are
-pinned in an overrides file (below) rather than parsed from folder names. *[Claude's call:
-separate root keeps the ebook tree pure and lets models sit on another disk.]*
+pinned in an overrides file (below) rather than parsed from folder names.
 
 ### Catalogue
 
-Each set is one catalogue item with `kind: "model"` (books are `kind: "book"`, the default).
-Fields: id (same `book_id(collection, normalize_name(name))` scheme), title, creator (in
+Each set is one manifest entry with `kind: "model"`. `ManifestEntry.kind` already exists and is
+reserved for this; books are `"book"`. The entry's `meta` holds what the indexer would otherwise
+read from the file (title, preview present, part count, file types), since the file is never
+local again after ingest. Each set becomes one catalogue item.
+Fields: id (same `book_id(collection, normalize_name(name))` scheme, with `name` given as
+`<set>.zip` so a dot inside the set name is not taken for an extension *[revised 2026-12-29]*), title, creator (in
 `authors`), collection (in `bundle`), source, scale if known (e.g. 32 mm), supported/unsupported
 if known, size, file key, preview URL, `added_at`. Models get **no** book category; they have
 their own optional `type` facet (Miniatures, Terrain, Props, Other), defaulting to unset.
@@ -126,18 +147,26 @@ are the normal case.
 
 ### Preview images
 
-In order of preference, the indexer takes the first that exists:
+In order of preference, the indexer takes the first that exists *[revised 2026-12-29: sidecar
+first — Jay to confirm]*:
 
-1. An image inside the set (most commercial STL packs ship promo renders; choose the largest
-   JPG/PNG, preferring names like `render`, `preview`, `cover`, or the set's own name).
-2. A vendor image saved next to the set (`<set>.jpg|png`), e.g. downloaded from the Humble
-   product tile when the bundle is added.
-3. A render generated from the largest STL/3MF/OBJ in the set — plain, neutral grey, fixed
-   three-quarter camera.
+1. A vendor image saved next to the set (`<set>.jpg|jpeg|png|webp`), e.g. downloaded from the
+   Humble product tile when the bundle is added. It was put there deliberately, so it wins.
+2. An image inside the set (most commercial STL packs ship promo renders; choose the largest
+   JPG/PNG/WebP of at least 10 KB, preferring names like `render`, `preview`, `cover`, or the
+   set's own name).
+3. A render generated from the largest STL in the set — plain, neutral grey, fixed
+   three-quarter camera. (3MF and OBJ are not rendered.)
 4. A placeholder.
 
-Previews become WebP thumbnails the same way covers are today, behind the same CloudFront
-cookie gate. *[Claude's call; the renderer library is the builder's.]*
+Previews are made at ingest, before the local files are deleted, and stored as WebP thumbnails
+at `manifest/covers/<sha256>.webp` exactly like book covers, behind the same CloudFront cookie
+gate. On the site a model's preview is published as `/covers/<id>-<sha256 of the preview>[:12].webp`
+(books keep `/covers/<id>.webp`): covers are cached for a year and CloudFront ignores query
+strings, so a changed preview needs a new URL. *[revised 2026-12-29]* Changing a preview later means dropping a vendor image into the inbox under the set's
+name, which updates the entry without re-uploading the set. *[Claude's call; the renderer
+library is the builder's.]* Option 1 must read images from the ZIP without extracting it
+whole: a 3 GB set should not need 3 GB more of staging.
 
 ### Site
 
@@ -154,19 +183,30 @@ cookie gate. *[Claude's call; the renderer library is the builder's.]*
 
 ### Publishing and notifications
 
-`publish-new.sh` scans both roots. Model files upload to the books bucket under a `models/`
-prefix in Intelligent-Tiering; multipart upload is required at these sizes. Notifications say
-"N new models" separately from "N new books" (or one line covering both); a publish that adds
-only models must not say "0 new books". Backup (`backup.sh`) covers the models overrides file;
-whether model files are part of the off-site backup is the builder's call to raise with Jay
-(they are re-downloadable from most sources).
+`publish-new.sh` runs both ingests (books, then models) and then builds the index from the
+manifest, as it does for books today. Uploads use the same transfer settings as books (8 MiB
+multipart parts, Intelligent-Tiering, SHA-256 checksums). Notifications say "N new models"
+separately from "N new books"; a publish that adds only models must not say "0 new books".
+
+`remove`, `restore --to` and the parity checks already work on manifest entries of any kind.
+The builder confirms each against `kind: "model"` entries and adds the tests.
+
+**Protection and cost.** Model files get the same protection as books: versioned, locked for at
+least 30 days, recoverable with `restore`. The cost is that a removed or replaced set is still
+billed until its lock runs out, about 30–37 days. At roughly $0.004 per GB-month that's ~$0.25
+for the whole 61 GB of Humble sets, so no exception for models is worth its complexity. Model
+files are not copied to the backup bucket, which keeps metadata and tables only; the versioned,
+locked books bucket is their protection, as for books.
 
 ### Adding the Humble model bundles
 
-After the feature ships, Claude downloads both Humble model bundles through the secure browser
-(the existing `fetch2.py` path, which already handles signed URLs and resume), saves the Humble
-product image per item as the vendor preview, writes collection-level overrides (creator
-NSMiniatures; source Humble; type Miniatures / Terrain), and publishes. ~61 GB.
+After the feature ships *and the S3-master migration is done* (publishing is blocked until
+then), Claude downloads the Humble model bundles through the secure browser into the models
+inbox, one collection at a time. Downloads use signed URLs collected from the page's download
+buttons, and curl resumes interrupted transfers. Claude saves the Humble product image per item
+as the vendor preview, writes collection-level overrides (creator NSMiniatures; source Humble;
+type Miniatures / Terrain), and publishes. Each collection's local copy is deleted by ingest
+before the next is downloaded. ~61 GB uploaded in total, never more than ~54 GB on disk at once.
 
 ## Left to the builder
 
@@ -174,4 +214,7 @@ NSMiniatures; source Humble; type Miniatures / Terrain), and publishes. ~61 GB.
 - Zip compression level for folder sets; how an existing ZIP containing nested ZIPs is treated.
 - How `kind` is threaded through the web code (separate provider vs one filtered list).
 - Exact facet set and card layout within the Models view, reusing existing components.
-- Tests in the existing offline style (indexer pytest, infra vitest, web vitest).
+- Whether folder sets are zipped at ingest, or uploaded as folders and zipped on download (zip
+  at ingest is the default; the download path stays one presigned URL).
+- Tests in the existing offline style (indexer pytest with the `tests/s3fakes.py` fakes, infra
+  vitest, web vitest).

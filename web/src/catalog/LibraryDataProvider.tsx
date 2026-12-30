@@ -2,14 +2,17 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { fetchOverlay, setBookReadingStatus, type Overlay } from "./library";
 import { loadCatalog } from "./load";
 import { establishSession } from "./session";
-import type { Book, ReadingStatus } from "./types";
+import type { Book, ModelItem, ReadingStatus } from "./types";
 
 // The session cookie lasts 2h (SESSION_SECONDS); renew well within that
 // window so a long-open tab never hits the stale-cookie fallback.
 export const SESSION_RENEW_MS = 90 * 60 * 1000;
 
 export interface LibraryData {
+  /** Books only: models are filtered out before anything else derives from the catalogue. null while loading. */
   books: Book[] | null;
+  /** 3D-print model sets. null while loading. */
+  models: ModelItem[] | null;
   overlay: Overlay | null;
   loadError?: string;
   overlayError?: string;
@@ -34,6 +37,7 @@ interface Props { apiUrl: string; getIdToken: () => Promise<string>; fetchFn?: t
 // the notification bell resolves book titles through it.
 export function LibraryDataProvider({ apiUrl, getIdToken, fetchFn = fetch, children }: Props) {
   const [books, setBooks] = useState<Book[] | null>(null);
+  const [models, setModels] = useState<ModelItem[] | null>(null);
   const [overlay, setOverlay] = useState<Overlay | null>(null);
   const [loadError, setLoadError] = useState<string>();
   const [overlayError, setOverlayError] = useState<string>();
@@ -94,7 +98,11 @@ export function LibraryDataProvider({ apiUrl, getIdToken, fetchFn = fetch, child
           await establishSession(apiUrl, await getIdToken(), fetchFn);
           catalog = await loadCatalog(fetchFn);
         }
-        if (!cancelled) setBooks(catalog.books);
+        if (!cancelled) {
+          const isModel = (b: Book): b is ModelItem => b.kind === "model" && !!b.model;
+          setBooks(catalog.books.filter((b) => b.kind !== "model"));
+          setModels(catalog.books.filter(isModel));
+        }
         try {
           const o = await fetchOverlay(apiUrl, await getIdToken(), fetchFn);
           if (!cancelled) setOverlay(o);
@@ -127,11 +135,11 @@ export function LibraryDataProvider({ apiUrl, getIdToken, fetchFn = fetch, child
     };
   }, [apiUrl, getIdToken, fetchFn]);
 
-  const titles = useMemo(() => new Map((books ?? []).map((b) => [b.id, b.title])), [books]);
+  const titles = useMemo(() => new Map([...(books ?? []), ...(models ?? [])].map((b) => [b.id, b.title])), [books, models]);
   const titleOf = useCallback((id: string) => titles.get(id), [titles]);
 
-  const value = useMemo<LibraryData>(() => ({ books, overlay, loadError, overlayError, refreshOverlay, titleOf, setReadingStatus }),
-    [books, overlay, loadError, overlayError, refreshOverlay, titleOf, setReadingStatus]);
+  const value = useMemo<LibraryData>(() => ({ books, models, overlay, loadError, overlayError, refreshOverlay, titleOf, setReadingStatus }),
+    [books, models, overlay, loadError, overlayError, refreshOverlay, titleOf, setReadingStatus]);
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 
