@@ -7,11 +7,13 @@ from pathlib import Path
 from botocore.exceptions import ClientError
 
 from .catalog import build_catalog, write_outputs
+from .model_catalog import build_models
 from .config import load_config
 from .enrich import Enricher
 from .grouping_report import render_report
 from .hashes import HashCache
 from .ingest import ingest_inbox
+from .jsonio import read_json_or, write_json_atomic
 from .model_ingest import ingest_models
 from .migrate import EmptyScan, diff_catalogs, migrate
 from .manifest import Manifest, ManifestConflict, ManifestMissing, cover_key, load_manifest
@@ -307,9 +309,19 @@ def main(argv: list[str] | None = None) -> int:
             enricher=enricher,
             limit=args.limit,
         )
-        catalog_path = write_outputs(books, covers, cfg.output_dir)
+        # Model ids go into the same added.json build_books just wrote, for the notifier.
+        added_path = cfg.metadata_dir / "added.json"
+        added = read_json_or(added_path, {})
+        models, model_covers = build_models(
+            manifest, cfg.metadata_dir / "models-overrides.yaml", added,
+            _cover_loader(s3, cfg.books_bucket))
+        if models:
+            write_json_atomic(added_path, added)
+        catalog_path = write_outputs(books + models, {**covers, **model_covers}, cfg.output_dir)
         n_covers = sum(1 for b in books if b.cover_url)
         print(f"Indexed {len(books)} books ({n_covers} with covers) -> {catalog_path}")
+        if models:
+            print(f"Indexed {len(models)} models ({sum(1 for b in models if b.cover_url)} with previews)")
         return 0
 
     if args.command == "publish":

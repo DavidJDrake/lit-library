@@ -33,6 +33,7 @@ def build_catalog(books: list[Book], covers_by_id: dict[str, bytes]) -> dict:
                 ],
                 "coverUrl": b.cover_url,
                 "addedAt": b.added_at,
+                **({"kind": "model", "model": b.model} if b.kind == "model" else {}),
             }
             for b in books
         ],

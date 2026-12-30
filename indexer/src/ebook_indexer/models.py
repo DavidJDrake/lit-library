@@ -58,3 +58,6 @@ class Book:
     work_id: str = ""
     # On an edition's canonical copy only: the other editions linked to it by title and author.
     work_links: list[str] = field(default_factory=list)
+    # "book" or "model". Model items are never grouped into works or editions.
+    kind: str = "book"
+    model: dict | None = None
