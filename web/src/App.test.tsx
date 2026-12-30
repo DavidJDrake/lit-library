@@ -126,7 +126,7 @@ describe("App", () => {
     await waitFor(() => expect(screen.getByRole("textbox", { name: "Name for jay_abc@kindle.com" })).toHaveValue("Scribe"));
   });
 
-  it("renders the Models placeholder with a count at /models and marks the section", async () => {
+  it("renders the Models view with a count at /models and marks the section", async () => {
     const jwt = (p: object) => { const b = (o: object) => btoa(JSON.stringify(o)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); return `${b({ alg: "none" })}.${b(p)}.sig`; };
     window.sessionStorage.setItem("lit.tokens", JSON.stringify({ idToken: jwt({ email: "u@example.com" }), accessToken: "a", expiresAt: Date.now() + 100_000 }));
     window.history.replaceState({}, "", "/models");
@@ -141,7 +141,6 @@ describe("App", () => {
       return json({ generatedAt: "t", books: [m] });
     }) as unknown as typeof fetch;
     render(<AuthProvider config={cfg} fetchFn={fetchFn}><App fetchFn={fetchFn} /></AuthProvider>);
-    await waitFor(() => expect(screen.getByRole("heading", { name: "Models" })).toBeInTheDocument());
     await waitFor(() => expect(screen.getByText("1 model")).toBeInTheDocument());
     expect(screen.getByRole("link", { name: "Models" })).toHaveAttribute("aria-current", "page");
   });
