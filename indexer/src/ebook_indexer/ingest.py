@@ -106,7 +106,9 @@ def _safe_unlink(inbox: Path, rel_path: str) -> None:
 
 def ingest_inbox(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) -> IngestReport:
     report = IngestReport()
-    by_sha = manifest.by_sha256()
+    # Books only: a model with the same bytes is not this file's entry, and healing one as a book
+    # would rewrite it as kind="book".
+    by_sha = {e.sha256: e for e in manifest.entries.values() if e.kind == "book"}
     for f in scan_library(inbox):
         link = inbox / f.rel_path
         if link.is_symlink() or link.resolve() != f.path:
@@ -124,6 +126,14 @@ def ingest_inbox(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) -
             target_rel = dup.rel_path if dup is not None else f.rel_path
             key = dup.s3_key if dup is not None else f"books/{f.rel_path}"
             bundle = dup.bundle if dup is not None else f.bundle
+            existing = manifest.entries.get(target_rel)
+            if existing is not None and existing.kind != "book":
+                raise ValueError(f"{target_rel} collides with a non-book manifest entry")
+            new_id = book_id(bundle, normalize_name(PurePosixPath(target_rel).name))
+            clash = next((e.rel_path for e in manifest.entries.values()
+                          if e.id == new_id and e.kind != "book"), None)
+            if clash is not None:
+                raise ValueError(f"id collides with {clash}")
 
             meta = extract_file(f)
             meta.cover = thumbnail_webp(meta.cover) if meta.cover else None
@@ -137,7 +147,7 @@ def ingest_inbox(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) -
             previous = manifest.entries.get(target_rel)
             replacing = None if previous else _likely_replacement(manifest, f, meta)
             entry = ManifestEntry(
-                id=book_id(bundle, normalize_name(PurePosixPath(target_rel).name)),
+                id=new_id,
                 kind="book", bundle=bundle, rel_path=target_rel, format=f.format,
                 size=f.size, sha256=sha, s3_key=key,
                 added_at=previous.added_at if previous else today,

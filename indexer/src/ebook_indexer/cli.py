@@ -240,9 +240,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"updated: {len(report.updated)}")
         print(f"duplicates: {len(report.duplicates)}")
         print(f"previews updated: {len(report.previews_updated)}")
+        for path, reason in report.warnings:
+            print(f"warning: {path}: {reason}", file=sys.stderr)
         for path, reason in report.failed:
             print(f"failed: {path}: {reason}", file=sys.stderr)
-        return 1 if report.failed else 0
+        return 1 if report.failed else 0  # warnings (a stray file...) never stop the publish
 
     if args.command == "ingest":
         if cfg.inbox_root is None:
@@ -315,6 +317,15 @@ def main(argv: list[str] | None = None) -> int:
         models, model_covers = build_models(
             manifest, cfg.metadata_dir / "models-overrides.yaml", added,
             _cover_loader(s3, cfg.books_bucket))
+        # ingest refuses id collisions, but a model must never take over a book's id (its cover,
+        # its download), so one that does anyway is left out of the catalogue.
+        book_ids = {b.id for b in books}
+        for m in [m for m in models if m.id in book_ids]:
+            print(f"warning: model {m.formats[0].rel_path} left out: id collides with a book ({m.id})",
+                  file=sys.stderr)
+            models.remove(m)
+            model_covers.pop(m.id, None)
+        assert not (covers.keys() & model_covers.keys())
         if models:
             write_json_atomic(added_path, added)
         catalog_path = write_outputs(books + models, {**covers, **model_covers}, cfg.output_dir)

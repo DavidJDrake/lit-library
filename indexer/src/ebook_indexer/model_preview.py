@@ -1,7 +1,8 @@
 """Pick a preview image for a 3D-print model set.
 
-Preference order: best image inside the ZIP, then the sidecar image, then a
-render of the largest .stl in the ZIP, else None.
+Preference order: the sidecar image (put there deliberately), then the best
+image inside the ZIP, then a render of the largest .stl in the ZIP (3MF and OBJ
+are not rendered), else None.
 """
 
 import io

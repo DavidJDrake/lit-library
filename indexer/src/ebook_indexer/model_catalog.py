@@ -11,14 +11,34 @@ MODEL_TYPES = ("Miniatures", "Terrain", "Props", "Other")
 _FIELDS = ("title", "creator", "source", "scale", "supported", "type")
 
 
+def _checked(name: str, value):
+    """The override value in the shape the catalogue promises, or None when it can't be used."""
+    if name in ("title", "source", "scale"):
+        # bool is an int subclass, but "True" is never a meant title
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            return str(value)
+        return None
+    if name == "creator":
+        if isinstance(value, str) or (
+                isinstance(value, list) and value and all(isinstance(v, str) for v in value)):
+            return value
+        return None
+    if name == "supported":
+        return value if isinstance(value, bool) else None
+    if name == "type":
+        return value if isinstance(value, str) and value in MODEL_TYPES else None
+    return None
+
+
 def _apply(fields: dict, overrides: dict, who: str) -> None:
     for name, value in overrides.items():
         if name not in _FIELDS:
             continue
-        if name == "type" and value not in MODEL_TYPES:
-            print(f"warning: models-overrides: ignoring type {value!r} for {who}", file=sys.stderr)
+        checked = _checked(name, value)
+        if checked is None:
+            print(f"warning: models-overrides: ignoring {name} {value!r} for {who}", file=sys.stderr)
             continue
-        fields[name] = value
+        fields[name] = checked
 
 
 def build_models(manifest: Manifest, overrides_path: Path, added: dict[str, str],
@@ -51,7 +71,7 @@ def build_models(manifest: Manifest, overrides_path: Path, added: dict[str, str]
             cover_url=None, added_at=e.added_at, kind="model",
             model={"source": f["source"], "scale": f["scale"], "supported": f["supported"],
                    "type": f["type"], "partCount": e.meta.get("part_count"),
-                   "fileTypes": e.meta.get("file_types")},
+                   "fileTypes": e.meta.get("file_types") or []},
         ))
         if e.meta.get("has_cover"):
             thumb = load_cover(e.sha256)

@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 from ebook_indexer.catalog import build_catalog
@@ -42,4 +43,41 @@ def test_catalog_model_entry_shape():
     assert e["formats"] == [{"type": "zip", "size": 99, "s3Key": "models/Lovecraft/deep.zip"}]
     assert e["category"] == ""
     assert e["editionId"] == e["workId"] == e["id"] == "m1"
-    assert e["coverUrl"] == "/covers/m1.webp"
+    assert e["coverUrl"] == f"/covers/m1-{hashlib.sha256(b'x').hexdigest()[:12]}.webp"
+
+
+def _model(id="m1"):
+    return Book(id=id, title="Deep One", authors=[], description=None, category="", subjects=[],
+                publisher=None, bundle="L", year=None,
+                formats=[BookFormat("zip", 9, f"models/L/{id}.zip", f"models/L/{id}.zip")],
+                cover_url=None, added_at="2026-01-01", kind="model",
+                model={"source": None, "scale": None, "supported": None, "type": None,
+                       "partCount": 1, "fileTypes": []})
+
+
+def test_model_cover_url_carries_the_preview_hash_and_changes_with_it():
+    one = build_catalog([_model()], {"m1": b"preview one"})["books"][0]["coverUrl"]
+    two = build_catalog([_model()], {"m1": b"preview two"})["books"][0]["coverUrl"]
+    assert one == f"/covers/m1-{hashlib.sha256(b'preview one').hexdigest()[:12]}.webp"
+    assert one != two and two.startswith("/covers/m1-")
+
+
+def test_write_outputs_names_model_covers_by_hash_and_drops_stale_ones(tmp_path):
+    from ebook_indexer.catalog import write_outputs
+    books = _books()
+    write_outputs(books + [_model("0123456789abcdef")], {"b1": b"bk", "0123456789abcdef": b"v1"}, tmp_path)
+    covers = tmp_path / "covers"
+    h1 = hashlib.sha256(b"v1").hexdigest()[:12]
+    assert sorted(p.name for p in covers.iterdir()) == ["0123456789abcdef-" + h1 + ".webp", "b1.webp"]
+    (covers / "keepme.webp").write_bytes(b"k")  # not a model-cover name: never touched
+    books = _books()
+    write_outputs(books + [_model("0123456789abcdef")], {"b1": b"bk", "0123456789abcdef": b"v2"}, tmp_path)
+    h2 = hashlib.sha256(b"v2").hexdigest()[:12]
+    assert sorted(p.name for p in covers.iterdir()) == [
+        "0123456789abcdef-" + h2 + ".webp", "b1.webp", "keepme.webp"]
+    data = json.loads((tmp_path / "catalog.json").read_text())
+    assert data["books"][2]["coverUrl"] == f"/covers/0123456789abcdef-{h2}.webp"
+    assert data["books"][0]["coverUrl"] == "/covers/b1.webp"
+    books = _books()
+    write_outputs(books + [_model("0123456789abcdef")], {"b1": b"bk"}, tmp_path)  # preview gone
+    assert sorted(p.name for p in covers.iterdir()) == ["b1.webp", "keepme.webp"]

@@ -91,3 +91,35 @@ def test_added_written_for_models(tmp_path):
     added = {"other": "2020-01-01"}
     build_models(_manifest(e), tmp_path / "x.yaml", added, lambda s: None)
     assert added == {"other": "2020-01-01", e.id: "2026-02-03"}
+
+
+def test_override_values_are_type_checked(tmp_path, capsys):
+    e = _entry()
+    ov = _ov(tmp_path, {e.id: {"title": 1984, "source": 2.5, "scale": 28, "creator": 5,
+                               "supported": "no", "type": ["Terrain"]}})
+    (b,), _ = build_models(_manifest(e), ov, {}, lambda s: None)
+    assert b.title == "1984"
+    assert b.model["source"] == "2.5" and b.model["scale"] == "28"
+    assert b.authors == [] and b.model["supported"] is None and b.model["type"] is None
+    err = capsys.readouterr().err
+    for name in ("creator", "supported", "type"):
+        assert f"ignoring {name}" in err
+
+
+def test_creator_list_must_be_all_strings(tmp_path, capsys):
+    e = _entry()
+    ov = _ov(tmp_path, {COLL: {"creator": ["A", 3]}, e.id: {"supported": False, "title": True}})
+    (b,), _ = build_models(_manifest(e), ov, {}, lambda s: None)
+    assert b.authors == [] and b.model["supported"] is False and b.title == "Deep One Hybrid"
+    err = capsys.readouterr().err
+    assert "ignoring creator" in err and "ignoring title" in err
+
+
+def test_missing_file_types_become_an_empty_list(tmp_path):
+    e = _entry()
+    e.meta.pop("file_types")
+    (b,), _ = build_models(_manifest(e), tmp_path / "x.yaml", {}, lambda s: None)
+    assert b.model["fileTypes"] == []
+    e.meta["file_types"] = None
+    (b,), _ = build_models(_manifest(e), tmp_path / "x.yaml", {}, lambda s: None)
+    assert b.model["fileTypes"] == []

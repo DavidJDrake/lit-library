@@ -233,9 +233,10 @@ def test_loose_file_reported_not_a_set(tmp_path):
     (tmp_path / "Coll" / "notes.txt").write_text("x")
     make_png(tmp_path / "Coll" / "Orphan.png")  # image with no set and no entry
     report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
-    assert sorted(report.failed) == [("Coll/Orphan.png", "not a set"),
-                                     ("Coll/notes.txt", "not a set"),
-                                     ("stray.txt", "not a set")]
+    assert report.failed == []
+    assert sorted(report.warnings) == [("Coll/Orphan.png", "not a set"),
+                                       ("Coll/notes.txt", "not a set"),
+                                       ("stray.txt", "not a set")]
     assert (tmp_path / "stray.txt").exists() and (tmp_path / "Coll" / "notes.txt").exists()
 
 
@@ -408,3 +409,167 @@ def test_non_model_collision_uploads_nothing(tmp_path):
     assert len(report.failed) == 1 and "collides" in report.failed[0][1]
     assert s3.uploads == [] and len(s3.objects) == puts_before and z.exists()
     assert m.entries[book.rel_path] is book
+
+
+# --- final-review fixes ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("a, b", [("Lair Vol. 1", "Lair Vol. 2"), ("Orc 1.1", "Orc 1.2"),
+                                  ("2026.11 Frostfall", "2026.12 Frostfall")])
+def test_dotted_set_names_get_distinct_ids(tmp_path, a, b):
+    s3, m = fresh()
+    make_folder(tmp_path / "Coll" / a)
+    make_zip(tmp_path / "Coll" / f"{b}.zip")
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed == []
+    ea, eb = m.entries[model_rel_path("Coll", a)], m.entries[model_rel_path("Coll", b)]
+    assert ea.id != eb.id
+    assert ea.id == book_id("Coll", normalize_name(f"{a}.zip"))
+
+
+def test_undotted_set_id_is_unchanged(tmp_path):
+    s3, m = fresh()
+    make_zip(tmp_path / "Coll" / "Goblin_King.zip")
+    ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert m.entries["models/Coll/Goblin_King.zip"].id == book_id("Coll", "goblinking")
+
+
+@pytest.mark.parametrize("kind", ["model", "book"])
+def test_id_collision_fails_the_set_and_uploads_nothing(tmp_path, kind):
+    s3, m = fresh()
+    other = ManifestEntry(id=book_id("Coll", "goblin"), kind=kind, bundle="Coll",
+                          rel_path="models/Coll/goblin!.zip" if kind == "model" else "Coll/Goblin.epub",
+                          format="zip" if kind == "model" else "epub", size=1, sha256="e" * 64,
+                          s3_key="x", added_at="2026-01-01", updated_at=None, meta={})
+    m.entries[other.rel_path] = other
+    z = make_zip(tmp_path / "Coll" / "Goblin.zip")
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed == [("Coll/Goblin.zip", f"ValueError: id collides with {other.rel_path}")]
+    assert s3.uploads == [] and z.exists() and "models/Coll/Goblin.zip" not in m.entries
+
+
+@pytest.mark.parametrize("name", ["Dragon.recovered", "Dragon.recovered2"])
+def test_recovered_folder_is_skipped_with_a_warning(tmp_path, name):
+    s3, m = fresh()
+    make_folder(tmp_path / "Coll" / name)
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed == [] and report.added == []
+    assert report.warnings == [(f"Coll/{name}", "needs review (recovered files)")]
+    assert (tmp_path / "Coll" / name / "a.stl").exists() and s3.uploads == []
+
+
+def test_not_a_set_is_a_warning_and_junk_is_silent(tmp_path):
+    s3, m = fresh()
+    (tmp_path / "stray.txt").write_text("x")
+    (tmp_path / "desktop.ini").write_text("x")
+    (tmp_path / "Coll").mkdir()
+    (tmp_path / "Coll" / "desktop.ini").write_text("x")
+    (tmp_path / "Coll" / "Goblin.zip:Zone.Identifier").write_text("x")
+    make_zip(tmp_path / "Coll" / "Goblin.zip")
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed == [] and report.added == ["Coll/Goblin.zip"]
+    assert report.warnings == [("stray.txt", "not a set")]
+
+
+def test_folder_set_zip_skips_desktop_ini_and_zone_identifier(tmp_path):
+    s3, m = fresh()
+    folder = make_folder(tmp_path / "Coll" / "Dragon")
+    (folder / "desktop.ini").write_text("x")
+    (folder / "a.stl:Zone.Identifier").write_text("x")
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed == []
+    data = s3.objects[(BUCKET, "models/Coll/Dragon.zip")][0]
+    assert zipfile.ZipFile(io.BytesIO(data)).namelist() == ["a.stl", "sub/b.3mf"]
+    assert not folder.exists()
+
+
+@pytest.mark.skipif(hasattr(__import__("os"), "geteuid") and __import__("os").geteuid() == 0,
+                    reason="root can read a chmod 000 directory")
+def test_unreadable_subdirectory_fails_before_upload(tmp_path):
+    import os
+    s3, m = fresh()
+    folder = make_folder(tmp_path / "Coll" / "Dragon")
+    locked = folder / "locked"
+    locked.mkdir()
+    (locked / "c.stl").write_bytes(b"hidden")
+    os.chmod(locked, 0)
+    try:
+        report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    finally:
+        os.chmod(locked, 0o755)
+    assert len(report.failed) == 1 and report.failed[0][0] == "Coll/Dragon"
+    assert "Permission" in report.failed[0][1]
+    assert s3.uploads == [] and "models/Coll/Dragon.zip" not in m.entries
+    assert (locked / "c.stl").exists() and (folder / "a.stl").exists()
+
+
+def test_unreadable_subdirectory_at_delete_time_puts_folder_back(tmp_path, monkeypatch):
+    folder = make_folder(tmp_path / "Coll" / "Dragon")
+    s3, m = fresh()
+    real_walk = model_ingest.os.walk
+
+    def walk(top, **kw):
+        if str(top).endswith(".deleting"):
+            assert kw.get("onerror") is not None
+            kw["onerror"](PermissionError(13, "Permission denied", str(Path(top) / "sub")))
+        return real_walk(top, **kw)
+    monkeypatch.setattr(model_ingest.os, "walk", walk)
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert len(report.failed) == 1 and "left in place" in report.failed[0][1]
+    assert (folder / "sub" / "b.3mf").exists()
+
+
+def test_zip_changed_during_ingest_is_kept(tmp_path, monkeypatch):
+    s3, m = fresh()
+    z = make_zip(tmp_path / "Coll" / "Goblin.zip")
+    real_verify = model_ingest._verify
+
+    def verify_then_touch(*a, **k):
+        real_verify(*a, **k)
+        z.write_bytes(z.read_bytes() + b"more")  # a copy still being written
+    monkeypatch.setattr(model_ingest, "_verify", verify_then_touch)
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed == [("Coll/Goblin.zip",
+                              "ValueError: file changed during ingest; left in place")]
+    assert z.exists()
+
+
+def test_duplicate_zip_changed_during_ingest_is_kept(tmp_path, monkeypatch):
+    s3, m = fresh()
+    make_zip(tmp_path / "Coll" / "Goblin.zip")
+    ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    z = make_zip(tmp_path / "Coll" / "Goblin.zip")
+    real_current = model_ingest._s3_copy_is_current
+
+    def current_then_touch(*a, **k):
+        out = real_current(*a, **k)
+        z.write_bytes(z.read_bytes() + b"more")
+        return out
+    monkeypatch.setattr(model_ingest, "_s3_copy_is_current", current_then_touch)
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed == [("Coll/Goblin.zip",
+                              "ValueError: file changed during ingest; left in place")]
+    assert z.exists()
+
+
+def test_second_sidecar_is_warned_and_left(tmp_path, monkeypatch):
+    monkeypatch.setattr(model_ingest, "pick_preview", lambda z, n, side: b"WEBP" if side else None)
+    s3, m = fresh()
+    make_zip(tmp_path / "Coll" / "Goblin.zip")
+    jpg = make_png(tmp_path / "Coll" / "Goblin.jpg")
+    png = make_png(tmp_path / "Coll" / "Goblin.png")
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.failed == [] and report.added == ["Coll/Goblin.zip"]
+    assert report.warnings == [("Coll/Goblin.png", "unused sidecar (another image was used)")]
+    assert not jpg.exists() and png.exists()
+
+
+def test_second_loose_sidecar_is_warned_and_left(tmp_path):
+    s3, m = fresh()
+    make_zip(tmp_path / "Coll" / "Goblin.zip")
+    ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    jpg = make_png(tmp_path / "Coll" / "Goblin.jpg")
+    png = make_png(tmp_path / "Coll" / "Goblin.png")
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.previews_updated == ["models/Coll/Goblin.zip"]
+    assert report.warnings == [("Coll/Goblin.png", "unused sidecar (another image was used)")]
+    assert not jpg.exists() and png.exists()
