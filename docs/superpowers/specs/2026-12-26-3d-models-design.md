@@ -130,7 +130,8 @@ Each set is one manifest entry with `kind: "model"`. `ManifestEntry.kind` alread
 reserved for this; books are `"book"`. The entry's `meta` holds what the indexer would otherwise
 read from the file (title, preview present, part count, file types), since the file is never
 local again after ingest. Each set becomes one catalogue item.
-Fields: id (same `book_id(collection, normalize_name(name))` scheme), title, creator (in
+Fields: id (same `book_id(collection, normalize_name(name))` scheme, with `name` given as
+`<set>.zip` so a dot inside the set name is not taken for an extension *[revised 2026-12-29]*), title, creator (in
 `authors`), collection (in `bundle`), source, scale if known (e.g. 32 mm), supported/unsupported
 if known, size, file key, preview URL, `added_at`. Models get **no** book category; they have
 their own optional `type` facet (Miniatures, Terrain, Props, Other), defaulting to unset.
@@ -146,19 +147,23 @@ are the normal case.
 
 ### Preview images
 
-In order of preference, the indexer takes the first that exists:
+In order of preference, the indexer takes the first that exists *[revised 2026-12-29: sidecar
+first — Jay to confirm]*:
 
-1. An image inside the set (most commercial STL packs ship promo renders; choose the largest
-   JPG/PNG, preferring names like `render`, `preview`, `cover`, or the set's own name).
-2. A vendor image saved next to the set (`<set>.jpg|png`), e.g. downloaded from the Humble
-   product tile when the bundle is added.
-3. A render generated from the largest STL/3MF/OBJ in the set — plain, neutral grey, fixed
-   three-quarter camera.
+1. A vendor image saved next to the set (`<set>.jpg|jpeg|png|webp`), e.g. downloaded from the
+   Humble product tile when the bundle is added. It was put there deliberately, so it wins.
+2. An image inside the set (most commercial STL packs ship promo renders; choose the largest
+   JPG/PNG/WebP of at least 10 KB, preferring names like `render`, `preview`, `cover`, or the
+   set's own name).
+3. A render generated from the largest STL in the set — plain, neutral grey, fixed
+   three-quarter camera. (3MF and OBJ are not rendered.)
 4. A placeholder.
 
 Previews are made at ingest, before the local files are deleted, and stored as WebP thumbnails
 at `manifest/covers/<sha256>.webp` exactly like book covers, behind the same CloudFront cookie
-gate. Changing a preview later means dropping a vendor image into the inbox under the set's
+gate. On the site a model's preview is published as `/covers/<id>-<sha256 of the preview>[:12].webp`
+(books keep `/covers/<id>.webp`): covers are cached for a year and CloudFront ignores query
+strings, so a changed preview needs a new URL. *[revised 2026-12-29]* Changing a preview later means dropping a vendor image into the inbox under the set's
 name, which updates the entry without re-uploading the set. *[Claude's call; the renderer
 library is the builder's.]* Option 1 must read images from the ZIP without extracting it
 whole: a 3 GB set should not need 3 GB more of staging.

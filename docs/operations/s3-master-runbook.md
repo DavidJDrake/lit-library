@@ -518,13 +518,22 @@ and use `remove` for the old copy.
 separate inbox and are stored under `models/<collection>/<set>.zip` in the books
 bucket. Design: `docs/superpowers/specs/2026-12-26-3d-models-design.md`.
 
-Prerequisites, both required before the first models publish:
+Prerequisites, all required before the first models publish, in this order:
 
-- The S3-master migration (step 6) must have run. `ingest-models` and `index`
-  need the manifest, and refuse (exit 2) without one.
-- Redeploy the notifications Lambda (admin, `cdk deploy`). Until it is
-  redeployed it refuses the `models_added` notification; the publish still
-  succeeds and only a warning is printed.
+1. The S3-master migration (step 6) must have run. `ingest-models` and `index`
+   need the manifest, and refuse (exit 2) without one.
+2. Deploy the infrastructure (admin, `cd infra && npx cdk deploy`). This
+   updates the notifications Lambda (until then it refuses the `models_added`
+   notification; the publish still succeeds with a warning) and the download
+   Lambda (pins model downloads to `.zip` and keeps models out of OPDS).
+3. Deploy the web app (admin, `scripts/deploy-web.sh`). The new build works
+   with today's books-only catalogue, so it can go out first, at any time.
+
+Why the order matters: the site that is live today knows nothing about
+`kind: "model"`. If a catalogue with models is published before the new web
+build is deployed, the old site shows every model as a book, in book search,
+facets and category counts. So both deploys come before the first publish that
+contains a model.
 
 Set `models_inbox_root` in `config.yaml` (the commented example is in
 `config.example.yaml`). When it is set, `scripts/publish-new.sh` runs
@@ -550,7 +559,8 @@ models-inbox/
 
 The set name is the ZIP's stem or the folder's name, and it becomes the title
 (cleaned up) and, with the collection, the item id. Symlinks, `.DS_Store`,
-`__MACOSX` and `._*` files are skipped. A ZIP is uploaded as it is; a folder is
+`__MACOSX`, `Thumbs.db`, `desktop.ini`, `._*` and `*:Zone.Identifier` files are
+skipped silently. A ZIP is uploaded as it is; a folder is
 zipped deterministically first. A set with the same name and new content updates
 the existing item (same id and added date); identical content is a duplicate and
 its inbox copy is deleted once S3 is confirmed current. Local files are deleted
@@ -558,12 +568,22 @@ only after the manifest is saved.
 
 *Sidecar preview.* A sidecar image `<set>.jpg|jpeg|png|webp` next to the set
 wins over any image inside the ZIP; without one the indexer picks an image from
-the ZIP, then renders the largest STL/3MF/OBJ, then shows a placeholder (a
-broken preview never blocks a set). The sidecar is deleted only once it has
+the ZIP, then renders the largest STL (3MF and OBJ are not rendered), then
+shows a placeholder (a broken preview never blocks a set). The sidecar is deleted only once it has
 been uploaded as the preview. A sidecar dropped on its own later, matching the
 name of a set already in the library, updates just that set's preview without
 re-uploading the set. An unreadable sidecar is kept in the inbox and reported
-as `sidecar image unreadable`.
+as `sidecar image unreadable`. Use one image per set: if there are two
+(`Goblin.jpg` and `Goblin.png`), the first by extension is used and the other is
+left in the inbox with the warning `unused sidecar (another image was used)`.
+Delete or rename it, or the next run will apply it as a new preview. A changed
+preview gets a new URL on the site (`/covers/<id>-<hash>.webp`), so it shows
+straight away despite the year-long cover cache.
+
+*Set names and ids.* The id comes from the collection and the full set name, so
+`Lair Vol. 1` and `Lair Vol. 2` are different items. If a new set's id is already
+used by another entry (book or model), the set fails with
+`id collides with <rel_path>` before anything is uploaded; rename the set.
 
 *Metadata.* Optional `metadata/models-overrides.yaml`, keyed by collection name
 (applies to every set in it) or by item id (wins over the collection):
@@ -585,27 +605,52 @@ the notification says "N new models". `remove <id-or-rel-path>` and
 `restore --to` work on model entries exactly as on books.
 
 *If ingest-models reports a problem.* Nothing is deleted from the inbox until
-the manifest is saved, so every failure is safe to fix and re-run.
+the manifest is saved, so every failure is safe to fix and re-run. Lines
+starting `failed:` make `ingest-models` exit 1, which stops `publish-new.sh`
+before anything is published (books included). Lines starting `warning:` are
+left in the inbox for you to look at and do not stop the publish.
+
+- `file changed during ingest; left in place` (a ZIP set): the ZIP's size or
+  modification time changed between hashing and deleting, e.g. a copy was still
+  being written. The ZIP is kept. Let the copy finish and re-run; it uploads
+  again as an update.
+- An unreadable subfolder in a folder set (`PermissionError: ...`): the set
+  fails before anything is uploaded. Fix the permissions and re-run.
 
 - `folder changed during ingest; left in place`: files were edited while the
   set was being zipped, so the upload may not match the folder. The folder is
   back at its original path. Re-run `ingest-models`; the set uploads again as
   an update.
-- `<set>.recovered` (or `.recovered2`...) folders: the folder was moved aside
-  to be deleted, found changed, and put back, but its original path was taken
-  by something new. Check what is in it, then move what you want back into the
-  collection folder as the set and re-run, or delete the `.recovered` folder
-  if the set is already in the library.
+- `<set>.recovered` (or `.recovered2`...) folders, reported as the warning
+  `needs review (recovered files)`: the folder was moved aside to be deleted,
+  found changed, and put back, but its original path was taken by something
+  new. `ingest-models` never ingests these. Check what is in it, then move what
+  you want back into the collection folder as the set (under its own name) and
+  re-run, or delete the `.recovered` folder if the set is already in the
+  library.
 - `.staging` leftovers in the models inbox: scratch space, never scanned as a
-  set. A `.staging/<collection>/<set>.deleting` folder means the upload
-  succeeded and the manifest is saved, but removing the local folder was
-  interrupted; the message names the folder. Its contents were uploaded, so
-  delete the leftovers by hand. If the message says `could not move files
-  back`, the folder was found changed first: compare it with the set before
-  deleting, since the changes were not uploaded. A stray `<set>.zip` in `.staging` is a temporary ZIP from a crashed
-  run and is also safe to delete.
-- `not a set`: a loose file at the top of the inbox or a non-ZIP file in a
-  collection. It is left alone; move or delete it.
+  set.
+  - `.staging/<collection>/<set>.deleting` (or `.deleting1`...) means the
+    upload succeeded and the manifest is saved, but removing the local folder
+    did not finish. If ingest reported it, the `failed:` line names the folder
+    (`could not finish deleting; leftovers are in ...`). If the run crashed or
+    was killed mid-delete, nothing is reported and the folder is simply there.
+    Either way its contents were uploaded, so delete it by hand.
+  - If the message says `could not move files back`, the folder was found
+    changed before the delete: compare it with the set in the library before
+    deleting, since the changes were not uploaded.
+  - A stray `<set>.zip` in `.staging` is a temporary ZIP from a crashed run and
+    is safe to delete.
+- `sidecar image unreadable`: the set was ingested; the image was kept. Replace
+  it with a readable image to set the preview, or delete it.
+- An orphan sidecar: an image left in a collection after its set has gone
+  (it was unreadable, unused, or the set's delete failed). On the next run, if
+  its name matches a set already in the library, it becomes that set's new
+  preview and is deleted (`previews updated: 1`); if it matches nothing it is
+  reported as the warning `not a set` and left alone. Delete it if you do not
+  want it as the preview.
+- `not a set` (a warning): a loose file at the top of the inbox, or a non-ZIP
+  file in a collection. It is left alone; move or delete it.
 
 **Remove a book.** Use the book id or its `rel_path` from the manifest:
 
