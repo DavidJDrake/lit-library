@@ -208,3 +208,17 @@ def test_models_payload_caps_ids_at_20(tmp_path):
     r = run(tmp_path, {}, {i: "y" for i in ids}, "--dry-run", "--catalog", str(cat))
     (p,) = _dry_payloads(r)
     assert p["type"] == "models_added" and p["count"] == 25 and len(p["bookIds"]) == 20
+
+
+def test_count_only_splits_by_kind_and_never_fails_on_a_bad_catalog(tmp_path):
+    added = {"b1": "y", "b2": "y", "m1": "y"}
+    cat = _cat(tmp_path, [{"id": "b1"}, {"id": "b2"}, {"id": "m1", "kind": "model"}])
+    r = run(tmp_path, {}, added, "--count-only", "--catalog", str(cat))
+    assert r.returncode == 0 and r.stdout.splitlines() == ["new books: 2", "new models: 1"]
+    bad = tmp_path / "bad.json"
+    for content in ("{nope", "[]", '{"books": 5}'):
+        bad.write_text(content)
+        r = run(tmp_path, {}, added, "--count-only", "--catalog", str(bad))
+        assert r.returncode == 0 and r.stdout.splitlines() == ["new books: 3", "new models: 0"]
+    r = run(tmp_path, {}, added, "--count-only", "--catalog", str(tmp_path / "missing.json"))
+    assert r.returncode == 0 and r.stdout.splitlines() == ["new books: 3", "new models: 0"]

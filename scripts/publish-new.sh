@@ -15,15 +15,8 @@ if grep -Eq '^[[:space:]]*models_inbox_root:[[:space:]]*[^[:space:]#]' ../config
   .venv/bin/python -m ebook_indexer ingest-models --config ../config.yaml
 fi
 .venv/bin/python -m ebook_indexer index --config ../config.yaml
-# New ids = added.json keys not in the before-snapshot; models are told apart by catalog.json kind.
-.venv/bin/python -c "
-import json,sys
-new=set(json.load(open('../metadata/added.json')))-set(json.load(open(sys.argv[1])))
-cat=json.load(open('../out/catalog.json')).get('books',[])
-models={b['id'] for b in cat if isinstance(b,dict) and b.get('kind')=='model'}
-print('new books:',len(new-models))
-print('new models:',len(new&models))
-" "$BEFORE"
+# Report only: never let it stop the publish (a missing or odd catalog just counts everything as books).
+.venv/bin/python "$ROOT/scripts/notify-books-added.py" --count-only --before "$BEFORE" --added ../metadata/added.json --catalog ../out/catalog.json || echo "new books: ? (count failed)"
 .venv/bin/python -m ebook_indexer publish --config ../config.yaml
 echo "published — CloudFront invalidation requested for catalog.json"
 REGION=$(.venv/bin/python -c "import yaml;print(yaml.safe_load(open('../config.yaml')).get('aws_region','us-east-1'))" 2>/dev/null || echo us-east-1)

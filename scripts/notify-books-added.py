@@ -79,6 +79,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--outputs", default=str(ROOT / "infra" / "outputs.json"))
     ap.add_argument("--region", default="us-east-1")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--count-only", action="store_true",
+                    help="print 'new books: N' and 'new models: N' (every non-model new id is a book) and exit")
     args = ap.parse_args(argv[1:])
 
     try:
@@ -94,6 +96,11 @@ def main(argv: list[str]) -> int:
     if not isinstance(added, dict):
         return warn(f"{args.added} is not a JSON object (got {type(added).__name__}); books-added notification skipped")
     ids = new_book_ids(before, added)
+    if args.count_only:
+        models = split_new_ids(ids, load_catalog_books(args.catalog or str(ROOT / "out" / "catalog.json"), explicit=False))[1]
+        print(f"new books: {len(ids) - len(models)}")
+        print(f"new models: {len(models)}")
+        return 0
     if not ids:
         print("no new books or models; nothing to notify")
         return 0
