@@ -2,7 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModelItem } from "../catalog/types";
-import { FIXTURE } from "./fixtures";
+import { FIXTURE, model } from "./fixtures";
 import ModelsView from "./ModelsView";
 
 const data: { models: ModelItem[] | null; loadError: string | null } = { models: FIXTURE, loadError: null };
@@ -108,5 +108,17 @@ describe("ModelsView", () => {
     expect(await screen.findByText("Not allowed")).toBeInTheDocument();
     expect(startDownload).not.toHaveBeenCalled();
     await waitFor(() => expect(btn).toBeEnabled());
+  });
+
+  it("detail tolerates a null fileTypes and shows a non-boolean supported as nothing", async () => {
+    data.models = [model({ id: "z", title: "Odd",
+      model: { source: null, scale: null, supported: "no" as unknown as boolean, type: null, partCount: 2,
+        fileTypes: null as unknown as string[] } })];
+    view();
+    await openCard("Odd");
+    expect(await screen.findByText("Part count")).toBeInTheDocument();
+    expect(screen.queryByText("File types")).toBeNull();
+    expect(screen.queryByText("Supported")).toBeNull();
+    expect(screen.queryByText("Yes")).toBeNull();
   });
 });

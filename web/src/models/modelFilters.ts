@@ -9,15 +9,24 @@ export function emptyModelFilters(): ModelFilters {
   return { creator: new Set(), collection: new Set(), source: new Set(), type: new Set(), scale: new Set() };
 }
 
+// The catalogue is typed, but it is data: a hand-edited override can still put a number where a
+// string belongs. Everything compared or lower-cased goes through text() first.
+function text(v: unknown): string {
+  return v === null || v === undefined ? "" : String(v);
+}
+
 // A missing value (no creator, unknown scale…) is null, never a facet option.
 function facetValue(item: ModelItem, facet: ModelFacet): string | null {
-  switch (facet) {
-    case "creator": return item.authors[0] || null;
-    case "collection": return item.bundle || null;
-    case "source": return item.model.source;
-    case "type": return item.model.type;
-    case "scale": return item.model.scale;
-  }
+  const raw = (() => {
+    switch (facet) {
+      case "creator": return item.authors[0];
+      case "collection": return item.bundle;
+      case "source": return item.model.source;
+      case "type": return item.model.type;
+      case "scale": return item.model.scale;
+    }
+  })();
+  return text(raw) || null;
 }
 
 export function applyModelFilters(items: ModelItem[], filters: ModelFilters): ModelItem[] {
@@ -52,11 +61,11 @@ export function modelFacetCounts(
 export function searchModels(items: ModelItem[], query: string): ModelItem[] {
   const q = query.trim().toLowerCase();
   if (!q) return items;
-  return items.filter((i) => [i.title, i.authors[0] ?? "", i.bundle].some((s) => s.toLowerCase().includes(q)));
+  return items.filter((i) => [i.title, i.authors[0], i.bundle].some((s) => text(s).toLowerCase().includes(q)));
 }
 
 export function sortModels(items: ModelItem[], sort: ModelSort = "added"): ModelItem[] {
   const copy = [...items];
-  if (sort === "title") return copy.sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
-  return copy.sort((a, b) => b.addedAt.localeCompare(a.addedAt) || a.id.localeCompare(b.id));
+  if (sort === "title") return copy.sort((a, b) => text(a.title).localeCompare(text(b.title)) || text(a.id).localeCompare(text(b.id)));
+  return copy.sort((a, b) => text(b.addedAt).localeCompare(text(a.addedAt)) || text(a.id).localeCompare(text(b.id)));
 }

@@ -25,16 +25,19 @@ export default function ModelDetail({ model, onClose, onDownload }: Props) {
   const { model: info } = model;
   const size = model.formats[0]?.size;
   const rows: Array<[string, string]> = [];
-  const add = (label: string, value: string | null | undefined) => { if (value) rows.push([label, value]); };
+  const add = (label: string, value: unknown) => {
+    if (value !== null && value !== undefined && value !== "") rows.push([label, String(value)]);
+  };
   add("Creator", model.authors[0]);
   add("Collection", model.bundle);
   add("Source", info.source);
   add("Scale", info.scale);
-  if (info.supported !== null) add("Supported", info.supported ? "Yes" : "No");
+  if (typeof info.supported === "boolean") add("Supported", info.supported ? "Yes" : "No");
   add("Type", info.type);
   if (size !== undefined) add("Size", formatSize(size));
   if (info.partCount !== null) add("Part count", String(info.partCount));
-  if (info.fileTypes.length > 0) add("File types", info.fileTypes.join(", "));
+  const fileTypes = Array.isArray(info.fileTypes) ? info.fileTypes : [];
+  if (fileTypes.length > 0) add("File types", fileTypes.join(", "));
 
   async function download() {
     setBusy(true);

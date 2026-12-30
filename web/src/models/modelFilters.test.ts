@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FIXTURE } from "./fixtures";
+import { FIXTURE, model } from "./fixtures";
 import { MODEL_FACETS, applyModelFilters, emptyModelFilters, modelFacetCounts, searchModels, sortModels } from "./modelFilters";
 
 describe("modelFilters", () => {
@@ -38,5 +38,23 @@ describe("modelFilters", () => {
   it("sorts newest first by default, or by title", () => {
     expect(sortModels(FIXTURE).map((m) => m.id)).toEqual(["a", "b", "c"]);
     expect(sortModels(FIXTURE, "title").map((m) => m.title)).toEqual(["Barrel", "Castle Wall", "Dragon"]);
+  });
+
+  it("survives non-string catalogue values (an old or hand-edited catalogue)", () => {
+    const odd = [
+      model({ id: "x", title: 1984 as unknown as string, authors: [7 as unknown as string], bundle: "P",
+        model: { source: 3 as unknown as string, scale: 28 as unknown as string, supported: null, type: null,
+          partCount: null, fileTypes: [] } }),
+      model({ id: "y", title: "Alpha", bundle: "P",
+        model: { source: null, scale: "32mm", supported: null, type: null, partCount: null, fileTypes: [] } }),
+    ];
+    const f = modelFacetCounts(odd, emptyModelFilters());
+    expect(f.scale.map((o) => o.value)).toEqual(["28", "32mm"]);
+    expect(f.creator).toEqual([{ value: "7", count: 1 }]);
+    const scale28 = { ...emptyModelFilters(), scale: new Set(["28"]) };
+    expect(applyModelFilters(odd, scale28).map((m) => m.id)).toEqual(["x"]);
+    expect(searchModels(odd, "198").map((m) => m.id)).toEqual(["x"]);
+    expect(searchModels(odd, "7").map((m) => m.id)).toEqual(["x"]);
+    expect(sortModels(odd, "title").map((m) => m.id)).toEqual(["x", "y"]);
   });
 });
