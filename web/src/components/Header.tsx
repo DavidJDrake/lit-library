@@ -3,7 +3,7 @@ import Link from "./Link";
 
 interface Props { section?: "books" | "models"; email?: string; onSignOut: () => void; bell?: ReactNode }
 
-export default function Header({ section = "books", email, onSignOut, bell }: Props) {
+export default function Header({ section, email, onSignOut, bell }: Props) {
   return (
     <header className="header">
       <h1><Link href="/">Lit Library</Link></h1>

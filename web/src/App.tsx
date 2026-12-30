@@ -43,7 +43,7 @@ function Shell({ fetchFn }: { fetchFn: typeof fetch }) {
   const bell = <NotificationBell isAdmin={auth.isAdmin} titleOf={titleOf} sender={auth.kindleSender} deviceLabelOf={deviceLabelOf} onResolve={resolveFromBell} />;
   return (
     <>
-      <Header section={path === "/models" ? "models" : "books"} email={auth.email} onSignOut={() => void signOut()} bell={bell} />
+      <Header section={path === "/models" ? "models" : path === "/" ? "books" : undefined} email={auth.email} onSignOut={() => void signOut()} bell={bell} />
       {path === "/settings"
         ? <SettingsPage apiUrl={auth.apiUrl} getIdToken={auth.getIdToken} fetchFn={fetchFn} />
         : path === "/notifications"

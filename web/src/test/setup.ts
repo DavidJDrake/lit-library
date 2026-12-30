@@ -13,4 +13,5 @@ window.scrollTo = () => {};
 
 afterEach(() => {
   window.sessionStorage.clear();
+  window.history.replaceState({}, "", "/");
 });

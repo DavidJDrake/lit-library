@@ -119,6 +119,8 @@ describe("App", () => {
     await userEvent.click(screen.getByRole("link", { name: "Settings" }));
     await waitFor(() => expect(screen.getByRole("heading", { name: "Settings" })).toBeInTheDocument());
     expect(window.location.pathname).toBe("/settings");
+    expect(screen.getByRole("link", { name: "Books" })).not.toHaveAttribute("aria-current");
+    expect(screen.getByRole("link", { name: "Models" })).not.toHaveAttribute("aria-current");
     // Confirms the page actually loaded the saved device from GET /kindle/devices, not just
     // that the route rendered with an empty (vacuously passing) list.
     await waitFor(() => expect(screen.getByRole("textbox", { name: "Name for jay_abc@kindle.com" })).toHaveValue("Scribe"));
