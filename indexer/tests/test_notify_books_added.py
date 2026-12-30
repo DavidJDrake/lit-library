@@ -222,3 +222,11 @@ def test_count_only_splits_by_kind_and_never_fails_on_a_bad_catalog(tmp_path):
         assert r.returncode == 0 and r.stdout.splitlines() == ["new books: 3", "new models: 0"]
     r = run(tmp_path, {}, added, "--count-only", "--catalog", str(tmp_path / "missing.json"))
     assert r.returncode == 0 and r.stdout.splitlines() == ["new books: 3", "new models: 0"]
+
+
+def test_count_only_models_only_never_says_zero_new_books(tmp_path):
+    cat = _cat(tmp_path, [{"id": "old"}, {"id": "m1", "kind": "model"}])
+    r = run(tmp_path, {"old": "x"}, {"old": "x", "m1": "y"}, "--count-only", "--catalog", str(cat))
+    assert r.returncode == 0 and r.stdout.splitlines() == ["new models: 1"]
+    r = run(tmp_path, {}, {}, "--count-only", "--catalog", str(cat))  # nothing new: as before
+    assert r.stdout.splitlines() == ["new books: 0", "new models: 0"]

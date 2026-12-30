@@ -80,7 +80,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--region", default="us-east-1")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--count-only", action="store_true",
-                    help="print 'new books: N' and 'new models: N' (every non-model new id is a book) and exit")
+                    help="print 'new books: N' (left out when only models are new) and 'new models: N' "
+                         "(every non-model new id is a book) and exit")
     args = ap.parse_args(argv[1:])
 
     try:
@@ -98,7 +99,9 @@ def main(argv: list[str]) -> int:
     ids = new_book_ids(before, added)
     if args.count_only:
         models = split_new_ids(ids, load_catalog_books(args.catalog or str(ROOT / "out" / "catalog.json"), explicit=False))[1]
-        print(f"new books: {len(ids) - len(models)}")
+        n_books = len(ids) - len(models)
+        if n_books or not models:  # a models-only publish never says "new books: 0"
+            print(f"new books: {n_books}")
         print(f"new models: {len(models)}")
         return 0
     if not ids:
