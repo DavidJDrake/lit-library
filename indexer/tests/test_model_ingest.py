@@ -249,3 +249,103 @@ def test_book_entries_untouched(tmp_path):
     ingest_models(tmp_path, s3, BUCKET, m, TODAY)
     assert m.entries[book.rel_path] is book and book.updated_at is None
     assert len(m.entries) == 2
+
+
+def test_sidecar_wins_over_zip_image_and_is_deleted(tmp_path, monkeypatch):
+    from ebook_indexer.model_preview import pick_preview as real_pick
+    monkeypatch.setattr(model_ingest, "pick_preview", real_pick)
+    import os as _os
+    inbox = tmp_path
+    big = io.BytesIO()
+    Image.frombytes("RGB", (200, 200), _os.urandom(200 * 200 * 3)).save(big, format="PNG")
+    make_zip(inbox / "Coll" / "Goblin.zip", {"a.stl": b"x", "Goblin_render.png": big.getvalue()})
+    img = make_png(inbox / "Coll" / "Goblin.png", (10, 200, 10))
+    s3, m = fresh()
+    report = ingest_models(inbox, s3, BUCKET, m, TODAY)
+    assert report.failed == []
+    e = m.entries["models/Coll/Goblin.zip"]
+    cover = s3.objects[(BUCKET, cover_key(e.sha256))][0]
+    side_img = Image.open(io.BytesIO(cover)).convert("RGB")
+    r, g, b = side_img.getpixel((side_img.width // 2, side_img.height // 2))
+    assert g > 150 and r < 80  # the green sidecar, not the noise image
+    assert not img.exists()
+
+
+def test_unreadable_sidecar_kept_and_reported_set_still_ingested(tmp_path):
+    make_zip(tmp_path / "Coll" / "Goblin.zip")
+    bad = tmp_path / "Coll" / "Goblin.png"
+    bad.write_bytes(b"not an image")
+    s3, m = fresh()
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert report.added == ["Coll/Goblin.zip"]
+    assert report.failed == [("Coll/Goblin.png", "sidecar image unreadable")]
+    assert bad.exists() and "models/Coll/Goblin.zip" in m.entries
+
+
+def test_sidecar_kept_when_not_the_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(model_ingest, "pick_preview", lambda *a, **k: None)
+    make_zip(tmp_path / "Coll" / "Goblin.zip")
+    img = make_png(tmp_path / "Coll" / "Goblin.png")
+    s3, m = fresh()
+    ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert img.exists()
+
+
+def test_rmtree_failure_leaves_no_set_shaped_folder(tmp_path, monkeypatch):
+    make_folder(tmp_path / "Coll" / "Dragon")
+    s3, m = fresh()
+
+    def boom(path, *a, **k):
+        raise OSError("disk says no")
+    monkeypatch.setattr(model_ingest.shutil, "rmtree", boom)
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert "models/Coll/Dragon.zip" in m.entries
+    assert len(report.failed) == 1
+    assert not (tmp_path / "Coll" / "Dragon").exists()
+    monkeypatch.undo()
+    again = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert again.added == [] and again.updated == [] and again.failed == []
+
+
+def test_file_added_after_zip_is_preserved(tmp_path, monkeypatch):
+    folder = make_folder(tmp_path / "Coll" / "Dragon")
+    s3, m = fresh()
+    real = model_ingest._build_zip
+
+    def build_then_add(f, dest):
+        stats = real(f, dest)
+        (f / "late.stl").write_bytes(b"late arrival")
+        return stats
+    monkeypatch.setattr(model_ingest, "_build_zip", build_then_add)
+    report = ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert (folder / "late.stl").read_bytes() == b"late arrival"
+    assert (folder / "a.stl").exists()
+    assert report.failed == [("Coll/Dragon", "ValueError: folder changed during ingest; left in place")]
+    assert "models/Coll/Dragon.zip" in m.entries
+
+
+def test_sha_match_with_book_entry_is_ignored(tmp_path):
+    s3, m = fresh()
+    z = make_zip(tmp_path / "Coll" / "Goblin.zip")
+    sha = hashlib.sha256(z.read_bytes()).hexdigest()
+    book = ManifestEntry(id="b1", kind="book", bundle="B", rel_path="B/x.zip", format="zip",
+                         size=1, sha256=sha, s3_key="books/B/x.zip",
+                         added_at="2026-01-01", updated_at=None, meta={"title": "X"})
+    m.entries[book.rel_path] = book
+    ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    assert m.entries["B/x.zip"] is book and book.kind == "book"
+    assert m.entries["models/Coll/Goblin.zip"].kind == "model"
+    assert (BUCKET, "models/Coll/Goblin.zip") in s3.objects
+
+
+def test_heal_keeps_existing_id_and_title(tmp_path):
+    s3, m = fresh()
+    make_zip(tmp_path / "Coll" / "Goblin.zip")
+    ingest_models(tmp_path, s3, BUCKET, m, "2026-01-01")
+    old = m.entries["models/Coll/Goblin.zip"]
+    del s3.objects[(BUCKET, old.s3_key)]
+    make_zip(tmp_path / "Coll" / "Other_Name.zip")  # identical bytes, different name
+    ingest_models(tmp_path, s3, BUCKET, m, TODAY)
+    e = m.entries["models/Coll/Goblin.zip"]
+    assert (e.id, e.added_at, e.meta["title"]) == (old.id, "2026-01-01", "Goblin")
+    assert "models/Coll/Other_Name.zip" not in m.entries

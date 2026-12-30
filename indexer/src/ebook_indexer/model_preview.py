@@ -96,6 +96,15 @@ def _render_stl(data: bytes) -> bytes | None:
 
 
 def pick_preview(zip_path: Path, set_name: str, sidecar: Path | None) -> bytes | None:
+    """Sidecar image first (put there deliberately), then best in-ZIP image, then an STL render."""
+    if sidecar is not None:
+        try:
+            out = thumbnail_webp(Path(sidecar).read_bytes())
+            if out:
+                return out
+        except Exception:
+            pass
+
     try:
         with zipfile.ZipFile(zip_path) as zf:
             for info in _image_candidates(zf, set_name):
@@ -107,14 +116,6 @@ def pick_preview(zip_path: Path, set_name: str, sidecar: Path | None) -> bytes |
                     return out
     except Exception:
         pass
-
-    if sidecar is not None:
-        try:
-            out = thumbnail_webp(Path(sidecar).read_bytes())
-            if out:
-                return out
-        except Exception:
-            pass
 
     try:
         with zipfile.ZipFile(zip_path) as zf:

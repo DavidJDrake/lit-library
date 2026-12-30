@@ -85,7 +85,7 @@ def test_largest_wins_among_equals_and_small_ignored(tmp_path, monkeypatch):
     assert seen == [b]
 
 
-def test_falls_back_to_sidecar_when_zip_has_no_images(tmp_path, monkeypatch):
+def test_uses_sidecar_when_zip_has_no_images(tmp_path, monkeypatch):
     seen = capture(monkeypatch)
     z = make_zip(tmp_path, {"part.3mf": b"x", "readme.txt": b"hi"})
     side = tmp_path / "side.png"
@@ -144,3 +144,23 @@ def test_huge_stl_is_sampled(tmp_path, monkeypatch):
     out = pick_preview(z, "S", None)
     assert out[:4] == b"RIFF"
     assert counts and counts[0] <= 50
+
+
+def test_sidecar_wins_over_zip_image(tmp_path, monkeypatch):
+    seen = capture(monkeypatch)
+    z = make_zip(tmp_path, {"Goblin_render.png": noise_png(30_000, 1)})
+    side = tmp_path / "side.png"
+    side.write_bytes(noise_png(20_000, 3))
+    assert pick_preview(z, "Goblin", side)
+    assert seen == [side.read_bytes()]
+
+
+def test_unreadable_sidecar_falls_through_to_zip_image(tmp_path, monkeypatch):
+    seen = capture(monkeypatch)
+    img = noise_png(30_000, 1)
+    z = make_zip(tmp_path, {"Goblin_render.png": img})
+    side = tmp_path / "side.png"
+    side.write_bytes(b"not an image")
+    monkeypatch.setattr(model_preview, "thumbnail_webp",
+                        lambda b, width=400: None if b == b"not an image" else b"RIFFxxxxWEBP")
+    assert pick_preview(z, "Goblin", side)

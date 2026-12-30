@@ -39,16 +39,20 @@ def _is_junk(name: str) -> bool:
     return name in _JUNK_NAMES or name.startswith("._")
 
 
-def _build_zip(folder: Path, dest: Path) -> None:
+def _build_zip(folder: Path, dest: Path) -> dict[str, tuple[int, int]]:
     """Deterministic ZIP of a folder: sorted members, fixed timestamps, no symlinks, no junk."""
     members: list[tuple[str, Path]] = []
+    stats: dict[str, tuple[int, int]] = {}
     for dirpath, dirs, files in os.walk(folder, followlinks=False):
         dirs[:] = [d for d in dirs if not _is_junk(d) and not (Path(dirpath) / d).is_symlink()]
         for name in files:
             p = Path(dirpath) / name
             if _is_junk(name) or p.is_symlink() or not p.is_file():
                 continue
-            members.append((p.relative_to(folder).as_posix(), p))
+            arc = p.relative_to(folder).as_posix()
+            st = p.stat()
+            stats[arc] = (st.st_size, st.st_mtime_ns)
+            members.append((arc, p))
     members.sort(key=lambda m: m[0])
     dest.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -58,6 +62,7 @@ def _build_zip(folder: Path, dest: Path) -> None:
             zi.external_attr = 0o644 << 16
             with open(p, "rb") as src, zf.open(zi, "w", force_zip64=True) as out:
                 shutil.copyfileobj(src, out, 1024 * 1024)
+    return stats
 
 
 def _zip_parts(zip_path: Path) -> tuple[int, list[str]]:
@@ -77,6 +82,37 @@ def _safe_rmtree(inbox: Path, path: Path) -> None:
     if path.is_symlink() or not path.resolve().is_relative_to(inbox.resolve()):
         raise ValueError(f"refusing to delete outside the inbox: {path}")
     shutil.rmtree(path)  # never follows symlinks; unlinks any it finds
+
+
+def _delete_folder_set(inbox: Path, folder: Path, coll: str, set_name: str,
+                       zipped: dict[str, tuple[int, int]]) -> None:
+    """Move the folder aside atomically, confirm it holds only what was zipped, then remove it.
+
+    A failed removal leaves a half-deleted tree under .staging (never scanned), not a set-shaped folder.
+    """
+    if folder.is_symlink() or not folder.resolve().is_relative_to(inbox.resolve()):
+        raise ValueError(f"refusing to delete outside the inbox: {folder}")
+    aside = inbox / STAGING / coll / f"{set_name}.deleting"
+    n = 0
+    while aside.exists() or aside.is_symlink():
+        n += 1
+        aside = inbox / STAGING / coll / f"{set_name}.deleting{n}"
+    aside.parent.mkdir(parents=True, exist_ok=True)
+    os.rename(folder, aside)
+    changed = False
+    for dirpath, dirs, files in os.walk(aside, followlinks=False):
+        dirs[:] = [d for d in dirs if not _is_junk(d)]
+        for name in files:
+            p = Path(dirpath) / name
+            if _is_junk(name) or p.is_symlink():
+                continue
+            st = p.stat()
+            if zipped.get(p.relative_to(aside).as_posix()) != (st.st_size, st.st_mtime_ns):
+                changed = True
+    if changed:
+        os.rename(aside, folder)  # back where it was, so the next run sees the full set
+        raise ValueError("folder changed during ingest; left in place")
+    shutil.rmtree(aside)
 
 
 def _delete_local(inbox: Path, path: Path) -> None:
@@ -115,19 +151,27 @@ def _sidecar_for(files: dict[str, Path], set_name: str) -> Path | None:
 
 def ingest_models(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) -> ModelIngestReport:
     report = ModelIngestReport()
-    by_sha = manifest.by_sha256()
+    by_sha = {e.sha256: e for e in manifest.entries.values() if e.kind == "model"}
 
     def fail(path: Path, reason: str) -> None:
         report.failed.append((path.relative_to(inbox).as_posix(), reason))
+
+    def delete_set(set_path: Path, coll: str, set_name: str, zipped) -> None:
+        if zipped is not None:
+            _delete_folder_set(inbox, set_path, coll, set_name, zipped)
+        else:
+            _delete_local(inbox, set_path)
 
     def process_set(coll: str, set_path: Path, set_name: str, sidecar: Path | None) -> None:
         rel = model_rel_path(coll, set_name)
         shown = set_path.relative_to(inbox).as_posix()
         is_folder = set_path.is_dir()
+        zipped: dict[str, tuple[int, int]] = {}
+        previous = None
         staged = inbox / STAGING / coll / f"{set_name}.zip"
         try:
             if is_folder:
-                _build_zip(set_path, staged)
+                zipped = _build_zip(set_path, staged)
                 zip_path = staged
             else:
                 zip_path = set_path
@@ -136,17 +180,23 @@ def ingest_models(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) 
             dup = by_sha.get(sha)
             if dup is not None and _s3_copy_is_current(s3, bucket, dup):
                 report.duplicates.append((shown, dup.rel_path))
-                if sidecar is not None and dup.kind == "model":
+                if sidecar is not None:
                     _preview_only(coll, sidecar, dup)
-                _delete_local(inbox, set_path)
+                delete_set(set_path, coll, set_name, zipped if is_folder else None)
                 return
             target = dup.rel_path if dup is not None else rel
             key = dup.s3_key if dup is not None else rel
             part_count, file_types = _zip_parts(zip_path)  # also rejects a corrupt ZIP
 
             webp = None
+            sidecar_ok = False
+            if sidecar is not None:
+                try:
+                    sidecar_ok = thumbnail_webp(sidecar.read_bytes()) is not None
+                except Exception:
+                    sidecar_ok = False
             try:
-                webp = pick_preview(zip_path, set_name, sidecar)
+                webp = pick_preview(zip_path, set_name, sidecar if sidecar_ok else None)
             except Exception:
                 webp = None
 
@@ -157,13 +207,17 @@ def ingest_models(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) 
                 s3.put_object(Bucket=bucket, Key=cover_key(sha), Body=webp,
                               ContentType="image/webp")
             previous = manifest.entries.get(target)
+            if previous is not None and previous.kind != "model":
+                previous = None
+                raise ValueError(f"{target} collides with a non-model manifest entry")
             entry = ManifestEntry(
-                id=dup.id if dup is not None else book_id(coll, normalize_name(set_name)),
-                kind="model", bundle=dup.bundle if dup is not None else coll,
+                id=previous.id if previous else book_id(coll, normalize_name(set_name)),
+                kind="model", bundle=previous.bundle if previous else coll,
                 rel_path=target, format="zip", size=size, sha256=sha, s3_key=key,
                 added_at=previous.added_at if previous else today,
                 updated_at=today if previous else None,
-                meta={"title": prettify(set_name), "has_cover": webp is not None,
+                meta={"title": previous.meta.get("title") or prettify(set_name) if previous
+                      else prettify(set_name), "has_cover": webp is not None,
                       "part_count": part_count, "file_types": file_types},
             )
             _save_with_rollback(s3, bucket, manifest, target, entry, previous)
@@ -183,9 +237,12 @@ def ingest_models(inbox: Path, s3, bucket: str, manifest: Manifest, today: str) 
             report.added.append(shown)
         by_sha[sha] = entry
         try:
-            _delete_local(inbox, set_path)
-            if sidecar is not None and webp is not None:
-                _safe_unlink(inbox, sidecar.relative_to(inbox).as_posix())
+            delete_set(set_path, coll, set_name, zipped if is_folder else None)
+            if sidecar is not None:
+                if sidecar_ok and webp is not None:
+                    _safe_unlink(inbox, sidecar.relative_to(inbox).as_posix())
+                elif not sidecar_ok:
+                    fail(sidecar, "sidecar image unreadable")
         except Exception as exc:
             fail(set_path, f"{type(exc).__name__}: {exc}")
 
